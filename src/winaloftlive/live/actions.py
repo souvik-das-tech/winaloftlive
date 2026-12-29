@@ -17,11 +17,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import win32api
+import win32gui
 
 from winaloftlive.desktop import approval, pointer_overlay
-from winaloftlive.desktop.background_press import NotAsked, PressError
+from winaloftlive.desktop.background_press import NotAsked, PressError, names_agree, pressable_at
 from winaloftlive.desktop.control import current_stop
-from winaloftlive.live.gate import Gate, Question
+from winaloftlive.infrastructure.thread_affinity import run_uia_affine
+from winaloftlive.live import check, local
+from winaloftlive.live.gate import Gate, Question, take_risk
 from winaloftlive.live.screen import Frame
 from winaloftlive.toolkit import NotAllowed, Toolbox
 from winaloftlive.workflow.recorder import recorder
@@ -32,6 +35,12 @@ MAX_OUTPUT = 16_000
 
 _X = "Horizontal position in the latest screen picture: 0 is the left edge, 1000 the right."
 _Y = "Vertical position in the latest screen picture: 0 is the top edge, 1000 the bottom."
+_RISK = (
+    "What this step does when it runs. pay: spends money or places an order. send: sends, posts, "
+    "shares or submits something to others. delete: deletes or overwrites something. command: "
+    "runs a command, script or unknown program. safe: none of these, such as opening, looking, "
+    "moving around or filling in a box."
+)
 _LABEL = "Number of a control from the last Snapshot, instead of x and y."
 
 
@@ -160,10 +169,12 @@ def declarations(toolbox: Toolbox) -> list[dict[str, Any]]:
             if argument == "label":
                 spec["description"] = _LABEL
             properties[argument] = spec
+        properties["risk"] = {
+            "type": "string", "enum": list(approval.RISKS), "description": _RISK,
+        }  # fmt: skip
         parameters: dict[str, Any] = {"type": "object", "properties": properties}
         required = [item for item in schema.get("required", []) if item in properties]
-        if required:
-            parameters["required"] = required
+        parameters["required"] = [*required, "risk"]
         result.append(
             {
                 "name": name,
@@ -224,6 +235,18 @@ _LOOKING_TOOLS = frozenset(
 )
 
 
+#: A click at a place that has changed would hit something that Gemini has not seen.
+_AIMED_TOOLS = _BACKGROUND_TOOLS | {"Click", "Type", "Scroll", "Move"}
+#: A second try this close to the first one, in pixels, is the same place.
+_SAME_PLACE = 40
+_NOT_LAUNCHED = ("not found in start menu", "failed to launch", "invalid app identifier")
+_TABBED = frozenset({"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "explorer"})
+
+
+def _near(a: Any, b: Any) -> bool:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= _SAME_PLACE
+
+
 class Actions:
     """Runs the calls that Gemini makes."""
 
@@ -236,6 +259,7 @@ class Actions:
         ask_before: Callable[[], str],
         before_input: Callable[[], None] = lambda: None,
         clear_way: Callable[[list[list[int]]], AbstractContextManager[Any]] = lambda _: nullcontext(),
+        grab: Callable[[], Frame] | None = None,
     ) -> None:
         """Bind the tools to the screen and the person in front of it.
 
@@ -246,6 +270,7 @@ class Actions:
             ask_before: When to ask: risky, always or never.
             before_input: Gives the keyboard focus back to the user's window.
             clear_way: Lets clicks at these points pass through the bar.
+            grab: Takes a picture, to check a place right before a click.
         """
         self.toolbox = toolbox
         self.desktop = desktop
@@ -253,6 +278,13 @@ class Actions:
         self._gate = Gate(desktop, ask_before)
         self._before_input = before_input
         self._clear_way = clear_way
+        self._grab = grab
+        #: Request and place of the last click that was refused because the place had changed.
+        self._refused: tuple[object, Any] | None = None
+        #: Request and place of the last click.
+        self._clicked: tuple[object, Any] | None = None
+        #: Nothing was done since the last Snapshot, so its labels are where they were.
+        self._fresh_labels = False
         #: What was sent last, and for which request, until something else happens.
         self._sent: tuple[object, Question] | None = None
         toolbox.host = self
@@ -290,8 +322,17 @@ class Actions:
     ) -> str:
         """Run one call and return what to tell the model. Never raises for a failed tool."""
         current_stop.set(stop)
+        args = dict(args)
         try:
-            text = await self.step(name, self.prepare(name, args, frame))
+            risk = take_risk(name, args)
+            label = args.get("label")
+            ready = self.prepare(name, args, frame)
+
+            async def still_there() -> None:
+                await self._check_target(name, ready, label, frame)
+
+            await still_there()
+            text = await self.step(name, ready, risk, still_there)
         except NotAllowed as error:
             return f"Not done: {error}"
         except Exception as error:
@@ -300,8 +341,123 @@ class Actions:
         logger.info("%s ran", name)
         return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT] + "\n[Cut here.]"
 
-    async def step(self, name: str, args: dict[str, Any]) -> str:
+    async def quick(self, command: local.Command, stop: threading.Event) -> str | None:
+        """Do a command that needs no AI, and return what to tell the user.
+
+        Returns:
+            None if it can't be done this way. Nothing was done then.
+        """
+        current_stop.set(stop)
+        self._before_input()
+        if recorder.running():
+            return None
+        window = win32gui.GetForegroundWindow()
+        if command.kind == local.SCROLL:
+            left, top, right, bottom = win32gui.GetWindowRect(window)
+            middle = (left + right) // 2, (top + bottom) // 2
+            if pointer_overlay.root_window_at(*middle) != window:
+                return None
+            name, args = "Scroll", {
+                "loc": list(middle), "direction": command.what, "wheel_times": command.amount,
+            }  # fmt: skip
+            words = f"Scrolled {command.what}."
+        elif command.kind == local.TAB:
+            if self.desktop.process_of(window) not in _TABBED:
+                return None
+            name, args, words = "Shortcut", {"shortcut": "ctrl+t"}, "Opened a new tab."
+        else:
+            name, args = "App", {"mode": "launch", "name": command.what}
+            words = f"Opened {command.what}."
+        try:
+            output = await self.step(name, args)
+        except NotAllowed:
+            return "Okay, not done."
+        except Exception as error:
+            logger.warning("A quick %s failed: %s", name, type(error).__name__)
+            # Something may have happened already, so nobody tries it again by itself.
+            return None if name == "App" else "That did not work. Ask again."
+        if name == "App":
+            if any(part in output.casefold() for part in _NOT_LAUNCHED):
+                return None
+            if "not detected yet" in output or "not in the foreground" in output:
+                return f"Opening {command.what}."
+        if "already" in output:
+            return f"It is at the {'end' if command.what == 'down' else 'start'} already."
+        return words
+
+    async def _check_target(
+        self, name: str, args: dict[str, Any], label: Any, frame: Frame
+    ) -> None:
+        """Compare the place of a click with the picture that Gemini decided on.
+
+        Raises:
+            NotAllowed: Something else is there now.
+        """
+        if name == "MultiSelect":
+            for item in args.get("labels") or []:
+                place = list(self.desktop.get_coordinates_from_label(int(item)))
+                await self._check_target("Click", {"loc": place}, item, frame)
+            return
+        drag = args.get("drag") not in (None, False, "false")
+        point = args.get("from_loc") if drag and "from_loc" in args else args.get("loc")
+        if point is None or name not in _AIMED_TOOLS or args.get("window_name"):
+            return
+        if args.get("clicks", 1) == 0 or (name == "Move" and not drag):
+            return
+        x, y = int(point[0]), int(point[1])
+        if label is not None and not self._fresh_labels:
+            await self._check_label(int(label), x, y)
+        if self._grab is None:
+            return
+        now = await asyncio.to_thread(self._grab)
+        if not check.same_window(frame, now, x, y):
+            raise NotAllowed(
+                "Another window is at that place now, so nothing was done. Look at the new picture."
+            )
+        request = current_stop.get()
+        # What scrolls has moved anyway, and a box that was just clicked shows its cursor.
+        if name == "Scroll" or (
+            name == "Type" and self._clicked and self._clicked[0] is request
+            and _near(self._clicked[1], point)
+        ):  # fmt: skip
+            return
+        if check.same_place(frame, now, x, y):
+            return
+        if self._refused and self._refused[0] is request and _near(self._refused[1], point):
+            self._refused = None  # A video or an animation: it never looks the same.
+            return
+        self._refused = request, point
+        raise NotAllowed(
+            "That place has changed since your picture, so nothing was done. Look at the new "
+            "picture. If the target is still there, do it again."
+        )
+
+    async def _check_label(self, label: int, x: int, y: int) -> None:
+        tree = getattr(self.desktop.desktop_state, "tree_state", None)
+        if tree is None:
+            return
+        wanted = tree.interactive_nodes[label].name
+        found, _ = await run_uia_affine(pressable_at, x, y)
+        if not names_agree(wanted, found):
+            raise NotAllowed(
+                f"'{found}' is at the place of label {label} now, not '{wanted}', so nothing was "
+                "done. Take a new Snapshot."
+            )
+
+    async def step(
+        self,
+        name: str,
+        args: dict[str, Any],
+        risk: str = approval.SAFE,
+        still_there: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         """Run one tool with its own arguments, and ask the user first where needed.
+
+        Args:
+            name: The tool.
+            args: Its arguments.
+            risk: What the model says that this step does.
+            still_there: Raises NotAllowed if the target changed while the user was asked.
 
         Raises:
             NotAllowed: The user did not say yes.
@@ -315,7 +471,7 @@ class Actions:
         points = [args[key] for key in ("loc", "from_loc") if key in args]
         if name not in _POINTER_TOOLS | _BACKGROUND_TOOLS:
             points = []
-        question = await self._look(name, args, points)
+        question = await self._look(name, args, points, risk)
         if question and self._sent and self._sent[0] is current_stop.get():
             if self._sent[1] == question:
                 raise NotAllowed(
@@ -325,17 +481,19 @@ class Actions:
         if question:
             await self.confirm(question)
             # The screen can change while the user is reading.
-            if await self._look(name, args, points) != question:
+            if await self._look(name, args, points, risk) != question:
                 raise NotAllowed(
                     "The screen changed while the owner was asked. Look at it again first."
                 )
+            if still_there:
+                await still_there()
         if name in _POINTER_TOOLS | _BACKGROUND_TOOLS | {"Shortcut", "App"}:
             pointer_overlay.clear_marks()  # What they point at is about to change.
         approved = approval.approved_target.set(question.target if question else None)
         gated = approval.gated.set(not self._gate.off)
         try:
             with self._clear_way(points):
-                output = await self._act(name, args)
+                output = await self._act(name, args, risk)
         finally:
             approval.gated.reset(gated)
             approval.approved_target.reset(approved)
@@ -343,16 +501,23 @@ class Actions:
             self._sent = current_stop.get(), question
         elif name not in _LOOKING_TOOLS:
             self._sent = None
+        if name in ("Snapshot", "ShowNumbers"):
+            self._fresh_labels = True
+        elif name not in _LOOKING_TOOLS:
+            self._fresh_labels = False
+            self._clicked = (
+                (current_stop.get(), args["loc"]) if name == "Click" and "loc" in args else None
+            )
         return output if isinstance(output, str) else repr(output)
 
-    async def _act(self, name: str, args: dict[str, Any]) -> Any:
+    async def _act(self, name: str, args: dict[str, Any], risk: str) -> Any:
         """Run the tool, with the app's own pointer where that works, else with the mouse."""
         work = self._without_mouse(name, args)
         if work:
             try:
                 return await asyncio.to_thread(work)
             except NotAsked:
-                return await self.step("BackgroundClick", {"loc": args["loc"]})
+                return await self.step("BackgroundClick", {"loc": args["loc"]}, risk)
             except (PressError, ValueError) as error:
                 if getattr(error, "touched", False):
                     raise
@@ -401,13 +566,13 @@ class Actions:
             logger.debug("The pointer could not be put back", exc_info=True)
 
     async def _look(
-        self, name: str, args: dict[str, Any], points: list[list[int]]
+        self, name: str, args: dict[str, Any], points: list[list[int]], risk: str
     ) -> Question | None:
         """Return what to ask before this call, with the user's own window in front."""
         if name in _INPUT_TOOLS:
             self._before_input()
         with self._clear_way(points):
-            return await self._gate.question(name, args)
+            return await self._gate.question(name, args, risk)
 
     async def confirm(self, question: Question) -> None:
         """Ask the user.

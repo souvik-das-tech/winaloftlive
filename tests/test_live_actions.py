@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from winaloftlive.desktop.background_press import NotAsked, PressError
+from winaloftlive.live import local
 from winaloftlive.live.actions import SHAPES, Actions, declarations
 from winaloftlive.live.gate import Question, question_for
 from winaloftlive.live.screen import Frame
@@ -45,7 +46,8 @@ def make(allow=True):
     return Actions(toolbox, desktop, ask=ask, ask_before=lambda: "risky"), desktop, asked
 
 
-def run(actions, name, args):
+def run(actions, name, args, risk="safe"):
+    args = {**args, "risk": risk}
     return asyncio.run(actions.run(name, args, FRAME, threading.Event()))
 
 
@@ -67,7 +69,8 @@ def test_declarations_show_x_and_y_and_plain_types():
     click = tools["Click"]["parametersJsonSchema"]["properties"]
     assert "loc" not in click
     assert click["x"]["type"] == click["y"]["type"] == "integer"
-    assert tools["Type"]["parametersJsonSchema"]["required"] == ["text"]
+    assert tools["Type"]["parametersJsonSchema"]["required"] == ["text", "risk"]
+    assert all("risk" in tool["parametersJsonSchema"]["required"] for tool in tools.values())
     text = json.dumps(list(tools.values()))
     assert "anyOf" not in text and '"null"' not in text
 
@@ -143,7 +146,7 @@ def sender():
 def test_send_is_not_pressed_twice_for_one_request():
     actions, desktop, asked = sender()
     request = threading.Event()
-    press = {"x": 500, "y": 500}
+    press = {"x": 500, "y": 500, "risk": "safe"}
 
     async def both():
         first = await actions.run("Click", press, FRAME, request)
@@ -226,3 +229,124 @@ def test_the_mouse_goes_back_unless_the_user_moved_it(monkeypatch, now, moved):
     monkeypatch.setattr("winaloftlive.live.actions.win32api.SetCursorPos", placed.append)
     asyncio.run(Actions._return_mouse((5, 6), [300, 300]))
     assert placed == ([(5, 6)] if moved else [])
+
+
+@pytest.mark.parametrize("args", [{}, {"risk": None}, {"risk": "harmless"}])
+def test_a_step_without_a_known_risk_does_not_run(args):
+    actions, desktop, _ = make()
+    call = actions.run("Click", {"x": 1, "y": 1, **args}, FRAME, threading.Event())
+    assert "pay, send, delete" in asyncio.run(call)
+    assert desktop.clicked == []
+
+
+@pytest.mark.parametrize(
+    ("risk", "voice"), [("pay", False), ("delete", False), ("command", False), ("send", True)]
+)
+def test_a_declared_risk_asks_even_if_the_button_has_no_telling_name(risk, voice):
+    actions, desktop, asked = make(allow=False)
+    assert run(actions, "Click", {"x": 1, "y": 1}, risk).startswith("Not done")
+    assert [(question.effect, question.voice) for question in asked] == [(risk, voice)]
+    assert desktop.clicked == []
+
+
+def test_calling_a_send_button_safe_still_asks():
+    actions, _, asked = sender()
+    run(actions, "Click", {"x": 1, "y": 1}, "safe")
+    assert [question.effect for question in asked] == ["send"]
+
+
+def test_the_stricter_of_name_and_declared_risk_counts():
+    actions, _, asked = sender()
+    run(actions, "Click", {"x": 1, "y": 1}, "pay")
+    assert [(question.effect, question.voice) for question in asked] == [("pay", False)]
+
+
+def test_looking_never_asks_whatever_it_is_called():
+    actions, desktop, asked = make()
+    desktop.quiet_scroll = lambda *_: "Scrolled."
+    assert run(actions, "Scroll", {"x": 1, "y": 1}, "delete") == "Scrolled."
+    assert asked == []
+
+
+def picture(handle=1, place=0):
+    gray = np.full((540, 960), 200, dtype=np.uint8)
+    gray[260:280:4, 470:490] = place
+    return Frame(b"", (0, 0, 1920, 1080), np.zeros((54, 96), dtype=np.float32), gray,
+                 ((handle, (0, 0, 1920, 1080)),))
+
+
+def click_on(seen, *later, times=1, allow=True, risk="safe", args=None):
+    actions, desktop, asked = make(allow)
+    shots = iter(later)
+    actions._grab = lambda: next(shots)
+    request = threading.Event()
+
+    async def clicks():
+        call = {"x": 500, "y": 500, "risk": risk, **(args or {})}
+        return [await actions.run("Click", call, seen, request) for _ in range(times)]
+
+    return asyncio.run(clicks()), desktop, asked
+
+
+def test_a_place_that_did_not_change_is_clicked():
+    _, desktop, _ = click_on(picture(), picture())
+    assert len(desktop.clicked) == 1
+
+
+def test_another_window_at_the_place_is_not_clicked():
+    (output,), desktop, _ = click_on(picture(1), picture(2))
+    assert output.startswith("Not done: Another window")
+    assert desktop.clicked == []
+
+
+def test_a_changed_place_is_clicked_only_at_the_second_try():
+    changed = picture(place=200)
+    outputs, desktop, _ = click_on(picture(), changed, changed, times=2)
+    assert outputs[0].startswith("Not done: That place has changed")
+    assert len(desktop.clicked) == 1
+
+
+def test_a_target_that_changes_during_the_question_is_not_clicked():
+    (output,), desktop, asked = click_on(picture(1), picture(1), picture(2), risk="pay")
+    assert len(asked) == 1
+    assert output.startswith("Not done: Another window")
+    assert desktop.clicked == []
+
+
+@pytest.mark.parametrize(("found", "clicks"), [("Delete all", 0), ("Save as", 1), ("", 1)])
+def test_an_old_label_needs_the_same_name(monkeypatch, found, clicks):
+    from types import SimpleNamespace as Bag
+
+    monkeypatch.setattr("winaloftlive.live.actions.pressable_at", lambda x, y: (found, "Button"))
+    actions, desktop, _ = make()
+    desktop.desktop_state = Bag(tree_state=Bag(interactive_nodes=[Bag(name="Save")]))
+    run(actions, "Click", {"label": 0})
+    assert len(desktop.clicked) == clicks
+
+
+def quick(actions, text):
+    return asyncio.run(actions.quick(local.parse(text), threading.Event()))
+
+
+def test_quick_commands(monkeypatch):
+    base = "winaloftlive.live.actions."
+    monkeypatch.setattr(base + "win32gui.GetForegroundWindow", lambda: 7)
+    monkeypatch.setattr(base + "win32gui.GetWindowRect", lambda _: (0, 0, 200, 100))
+    monkeypatch.setattr(base + "pointer_overlay.root_window_at", lambda *_: 7)
+    actions, desktop, _ = make()
+    done = []
+    desktop.quiet_scroll = lambda *args: done.append(args) or "Scrolled. It is at 40%."
+    desktop.shortcut = done.append
+    desktop.process_of = lambda _: "chrome"
+    desktop.app = lambda mode, name, *_: done.append(name) or f"{name} launched."
+    assert quick(actions, "scroll down") == "Scrolled down."
+    assert quick(actions, "new tab") == "Opened a new tab."
+    assert quick(actions, "open calculator") == "Opened Calculator."
+    assert done == [((100, 50), False, 5), "ctrl+t", "Calculator"]
+    desktop.process_of = lambda _: "photoshop"
+    assert quick(actions, "new tab") is None  # Ctrl+T is something else there.
+    desktop.app = lambda *_: "Calculator not found in start menu."
+    assert quick(actions, "open calculator") is None
+    monkeypatch.setattr(base + "pointer_overlay.root_window_at", lambda *_: 8)
+    assert quick(actions, "scroll down") is None
+    assert len(done) == 3

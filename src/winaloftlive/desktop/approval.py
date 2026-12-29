@@ -16,11 +16,14 @@ MODES = (RISKY, ALWAYS, NEVER)
 ANSWER_SECONDS = 40
 _MAX_NAME = 80
 
-PAY, SEND, DELETE = "pay", "send", "delete"
+PAY, SEND, DELETE, COMMAND, SAFE = "pay", "send", "delete", "command", "safe"
+#: What the model has to call each of its steps.
+RISKS = (SAFE, PAY, SEND, DELETE, COMMAND)
 EFFECTS = {
     PAY: "This may spend money or place an order.",
     SEND: "This may send, post or share something.",
     DELETE: "This may delete something for good.",
+    COMMAND: "This may run a command or a program.",
 }
 # Words for whole-word matching, in the common languages, and in
 # Bengali and Hindi. More specific phrases aren't needed: "pay" also finds "Pay now".

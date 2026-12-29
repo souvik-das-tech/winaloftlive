@@ -11,6 +11,7 @@ from winaloftlive.live.session import LiveSession
 class FakeCamera:
     def __init__(self):
         self.shots = 0
+        self.frozen = False
 
     def grab(self):
         self.shots += 1
@@ -19,18 +20,29 @@ class FakeCamera:
 
     settled = grab
 
+    def after_click(self, before):
+        return before if self.frozen else self.grab()
+
 
 class FakeActions:
     def __init__(self, output="Done."):
         self.calls = []
         self.output = output
         self.hold = None
+        self.quick_reply = "Scrolled down."
+        self.commands = []
 
     async def run(self, name, args, frame, stop):
         self.calls.append((name, args))
         if self.hold:
             await self.hold.wait()
         return self.output
+
+    async def quick(self, command, stop):
+        self.commands.append(command)
+        if self.hold:
+            await self.hold.wait()
+        return self.quick_reply
 
 
 class FakeBar:
@@ -271,3 +283,70 @@ async def test_notes_to_itself_are_left_out_of_the_reply():
     await session.get(serverContent={"outputTranscription": {"text": "Hello._thought\nI should"}})
     await session.get(serverContent={"turnComplete": True})
     assert session.bar.replies() == ["Hello."]
+
+
+async def two_calls(output="Clicked.", frozen=True, first="Click", **args):
+    actions = FakeActions(output)
+    session = Offline(actions)
+    session._camera.frozen = frozen
+    await session.ask("go")
+    calls = call(1, first, **args)["functionCalls"] + call(2, "Type", text="hi")["functionCalls"]
+    await session.get(toolCall={"functionCalls": calls})
+    return session, actions
+
+
+async def test_steps_after_a_click_without_effect_are_not_done():
+    session, actions = await two_calls()
+    assert len(actions.calls) == 1
+    first, second = session.outputs()
+    assert first.startswith("Clicked. Nothing visible changed")
+    assert second.startswith("Not done: nothing changed")
+
+
+async def test_steps_go_on_after_a_click_that_worked():
+    for how in (
+        {"frozen": False},
+        {"output": "Clicked. It is now focused."},
+        {"first": "BackgroundClick", "x": 1, "y": 1, "window_name": "Covered"},
+        {"first": "Shortcut", "shortcut": "ctrl+c"},
+    ):
+        _, actions = await two_calls(**how)
+        assert len(actions.calls) == 2, how
+
+
+async def test_a_simple_command_does_not_go_to_gemini():
+    actions = FakeActions()
+    session = Offline(actions)
+    await session.ask("scroll down")
+    assert session.bar.replies() == ["Scrolled down."]
+    assert session.sent == [] and session._turn is None
+
+
+async def test_gemini_gets_what_cannot_be_done_here():
+    actions = FakeActions()
+    actions.quick_reply = None
+    session = Offline(actions)
+    await session.ask("open chrome")
+    assert len(actions.commands) == 1
+    assert session.turns() == ["open chrome"]
+
+
+async def test_stop_ends_a_simple_command():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    task = asyncio.create_task(session.ask("open chrome"))
+    await asyncio.sleep(0.02)
+    turn = session._turn
+    await session.stop()
+    await asyncio.wait({task})
+    assert turn.stop.is_set()
+    assert session.bar.replies() == [] and session.sent == []
+
+
+def test_the_pause_that_ends_a_request_stays_in_a_sensible_range():
+    for wanted, used in ((500, 500), (0, 200), (99_999, 3000)):
+        session = LiveSession(key="k", model="m", actions=None, tools=[], camera=None,
+                              listener=None, silence_ms=wanted)
+        config = session._setup()["setup"]["realtimeInputConfig"]
+        assert config == {"automaticActivityDetection": {"silenceDurationMs": used}}

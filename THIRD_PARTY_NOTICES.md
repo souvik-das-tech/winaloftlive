@@ -27,7 +27,7 @@
   - `src/winaloftlive/live/session.py`: how a Gemini Live session is set up and how turns are handled
   - `src/winaloftlive/live/prompt.py`: parts of the instructions for the model
   - `src/winaloftlive/desktop/pointer_overlay.py`: how `place_numbers` chooses a place for each number
-- Opensky also inspired the floating bar, the pointer, the background clicks and the questions before risky steps. Its artwork is not included.
+- Opensky also inspired the floating bar, the pointer, the background clicks, the questions before risky steps, the risk that the model declares for each step, the checks around a click and the typed commands that need no AI. Its artwork is not included.
 
 ## Libraries in the packaged app
 

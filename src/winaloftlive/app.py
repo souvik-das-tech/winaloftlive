@@ -100,6 +100,7 @@ class Engine(QObject):
 
         desktop = Desktop()
         toolbox = build_toolbox(lambda: desktop)
+        camera = Camera(self._work_window.current)
         actions = Actions(
             toolbox,
             desktop,
@@ -107,6 +108,7 @@ class Engine(QObject):
             ask_before=lambda: self._settings.ask_before,
             before_input=self._work_window.give_back_focus,
             clear_way=lambda points: click_through(self._bar_handle, points),
+            grab=camera.grab,
         )
         self._clear_marks = pointer_overlay.clear_marks
         self._recorder = recorder
@@ -118,8 +120,9 @@ class Engine(QObject):
             model=self._settings.model,
             actions=actions,
             tools=declarations(toolbox),
-            camera=Camera(self._work_window.current),
+            camera=camera,
             listener=self,
+            silence_ms=self._settings.silence_ms,
         )
 
     # From the UI thread -----------------------------------------------------------------

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from winaloftlive.desktop import approval
@@ -20,6 +20,41 @@ _FREE = frozenset(
 )
 _READING_MODES = frozenset({"read", "list", "search", "info", "get"})
 _MAX_LISTED = 5
+#: Whatever the model calls these, they can't pay, send, delete or run anything.
+_HARMLESS = (_FREE - {"Workflow"}) | {"CopyScreen", "Scroll", "Clipboard"}
+_RANK = {approval.SEND: 1, approval.COMMAND: 2, approval.DELETE: 3, approval.PAY: 4}
+
+
+def is_harmless(name: str, args: dict[str, Any]) -> bool:
+    """Return whether a call only looks, so that what the model says about it doesn't matter."""
+    mode = args.get("mode")
+    if name in _HARMLESS or mode in _READING_MODES:
+        return True
+    if name in ("Click", "BackgroundClick"):
+        return args.get("clicks", 1) == 0
+    if name == "Move":
+        return args.get("drag") in (None, False, "false")
+    if name == "PowerShell":
+        return not args.get("command") and not args.get("kill")
+    if name == "Workflow":
+        return mode != "run"
+    return name == "App" and mode == "switch"
+
+
+def take_risk(name: str, args: dict[str, Any]) -> str:
+    """Take what the model calls this step out of its arguments.
+
+    Raises:
+        ValueError: It did not say, so the step must not run.
+    """
+    risk = args.pop("risk", None)
+    if is_harmless(name, args):
+        return approval.SAFE
+    if risk not in approval.RISKS:
+        raise ValueError(
+            f"Nothing was done. Say what this step does with risk: {', '.join(approval.RISKS)}."
+        )
+    return risk
 
 
 @dataclass(frozen=True)
@@ -91,8 +126,17 @@ class Gate:
         """Whether the user does not want to be asked at all."""
         return self._mode() == approval.NEVER
 
-    async def question(self, name: str, args: dict[str, Any]) -> Question | None:
-        """Return what the user has to be asked before this call, or None."""
+    async def question(
+        self, name: str, args: dict[str, Any], risk: str = approval.SAFE
+    ) -> Question | None:
+        """Return what the user has to be asked before this call, or None.
+
+        Args:
+            name: The tool.
+            args: Its arguments.
+            risk: What the model says that this step does. It can add a question or make one
+                stricter, but "safe" never takes one away.
+        """
         if self.off:
             return None
         question = question_for(name, args)
@@ -102,11 +146,32 @@ class Gate:
             except Exception as error:
                 # The tool reports wrong arguments and vanished windows better than the gate.
                 logger.info("The target of %s could not be read: %s", name, type(error).__name__)
+        if risk != approval.SAFE:
+            question = await self._declared(name, args, risk, question)
         if question or self._mode() != approval.ALWAYS:
             return question
         if name in _FREE or args.get("mode") in _READING_MODES:
             return None
         return Question(f"Use {name}?", json.dumps(args, ensure_ascii=False, indent=1, default=str), voice=True)
+
+    async def _declared(
+        self, name: str, args: dict[str, Any], risk: str, question: Question | None
+    ) -> Question:
+        """Return the question for a step that the model itself calls risky."""
+        voice = risk == approval.SEND
+        if question:
+            if risk != approval.COMMAND and _RANK[risk] > _RANK.get(question.effect, 0):
+                question = replace(question, effect=risk)
+            return replace(question, voice=question.voice and voice)
+        target = {"name": "", "title": "", "process": ""}
+        if name in _AIMED:
+            try:
+                target = await self._target(name, args)
+            except Exception as error:
+                logger.info("The target of %s has no name: %s", name, type(error).__name__)
+        title, detail = _words(name, args, " ".join(target["name"].split()))
+        where = target["title"] or target["process"]
+        return Question(title, detail, risk, where, target["name"], voice)
 
     async def _risk(self, name: str, args: dict[str, Any]) -> Question | None:
         if name in ("Click", "BackgroundClick"):
@@ -171,6 +236,28 @@ class Gate:
         where = target["title"] or target["process"]
         voice = effect == approval.SEND
         return Question(f"Press “{shown}”?", "", effect, where, target["name"], voice)
+
+
+_AIMED = frozenset({"Click", "BackgroundClick", "Type", "BackgroundType", "Shortcut"})
+
+
+def _words(name: str, args: dict[str, Any], target: str) -> tuple[str, str]:
+    """Return the title and the details of a question about a step."""
+    if name in ("Click", "BackgroundClick"):
+        if target:
+            return f"Press “{target}”?", ""
+        place = args.get("loc") or args.get("name") or args.get("label")
+        return "Click here?", f"The control does not say what it is. Place: {place}"
+    if name in ("Type", "BackgroundType"):
+        enter = " and press Enter" if args.get("press_enter") else ""
+        return f"Type this{enter}?", str(args.get("text") or "")
+    if name == "Shortcut":
+        return f"Press {args.get('shortcut')}?", ""
+    if name == "App":
+        return f"Open {args.get('name')}?", ""
+    if name == "Workflow":
+        return f"Run “{args.get('name')}”?", str(args.get("inputs") or "")
+    return f"Use {name}?", json.dumps(args, ensure_ascii=False, indent=1, default=str)
 
 
 def _is_address_bar(name: str) -> bool:

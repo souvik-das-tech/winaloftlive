@@ -14,6 +14,7 @@ import win32gui
 from PIL import Image, ImageDraw
 
 from winaloftlive.desktop import screenshot
+from winaloftlive.live.check import Windows, windows_now
 from winaloftlive.uia import Rect
 
 #: Gemini scales larger pictures down anyway.
@@ -21,6 +22,8 @@ MAX_SIDE = 1536
 JPEG_QUALITY = 78
 #: Mean brightness change (0-255) in any tile that counts as "something changed".
 _CHANGE = 3.0
+#: Width of the copy that shows whether the place of a click has changed.
+_GRAY_WIDTH = 960
 
 
 def draw_pointer(image: Image.Image, x: int, y: int) -> None:
@@ -38,6 +41,10 @@ class Frame:
     jpeg: bytes
     rect: tuple[int, int, int, int]
     tiles: np.ndarray = field(repr=False, compare=False)
+    #: The picture in gray and without the mouse pointer.
+    gray: np.ndarray | None = field(default=None, repr=False, compare=False)
+    #: The windows on the screen at that moment, front to back.
+    windows: Windows = field(default=(), repr=False, compare=False)
 
     def to_pixels(self, x: float, y: float) -> list[int]:
         """Turn a position on the 0-1000 grid into screen pixels.
@@ -60,6 +67,11 @@ class Frame:
             and self.rect == other.rect
             and float(np.abs(self.tiles - other.tiles).max()) < _CHANGE
         )
+
+
+def _gray(image: Image.Image) -> np.ndarray:
+    height = max(1, round(image.height * _GRAY_WIDTH / image.width))
+    return np.asarray(image.convert("L").resize((_GRAY_WIDTH, height), Image.Resampling.BOX))
 
 
 def _tiles(image: Image.Image) -> np.ndarray:
@@ -86,8 +98,10 @@ class Camera:
     def grab(self) -> Frame:
         """Take one picture now."""
         rect = self.display()
+        windows = windows_now()
         image, _ = screenshot.capture(Rect(*rect))
         image = image.convert("RGB")
+        gray = _gray(image)
         x, y = win32api.GetCursorPos()
         if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
             draw_pointer(image, x - rect[0], y - rect[1])
@@ -95,7 +109,22 @@ class Camera:
         image.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
         image.save(buffer, "JPEG", quality=JPEG_QUALITY)
-        return Frame(buffer.getvalue(), rect, tiles)
+        return Frame(buffer.getvalue(), rect, tiles, gray, windows)
+
+    def after_click(self, before: Frame, longest: float = 1.2, pause: float = 0.1) -> Frame:
+        """Wait until the screen differs from ``before`` and is still again.
+
+        Returns:
+            The new picture. It looks like ``before`` if nothing happened in time.
+        """
+        deadline = time.monotonic() + longest
+        while True:
+            time.sleep(pause)
+            frame = self.grab()
+            if not frame.looks_like(before):
+                return self.settled()
+            if time.monotonic() >= deadline:
+                return frame
 
     def settled(self, longest: float = 1.6, pause: float = 0.18) -> Frame:
         """Wait until the screen stops moving, then return the picture."""

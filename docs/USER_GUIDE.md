@@ -22,6 +22,10 @@ WinAloftLive clicks, opens files, types and scrolls with a pointer of its own, s
 
 Some things need the real mouse: right clicks, dragging, games, drawing areas and apps with unusual controls. Then it takes the mouse for a moment and puts it back where it was. Key combinations such as `Ctrl+S` go to the window in front. Keep a small part of a browser window visible, because browsers pause pages that are fully covered.
 
+### Simple commands without Gemini
+
+Type "scroll down", "new tab" or "open Chrome" and WinAloftLive does it by itself, also without internet. This works for common apps, in English, Bengali and Hindi, and only if you type nothing else: "open Chrome and go to Gmail" goes to Gemini. Spoken requests always go to Gemini.
+
 ### Workflows
 
 - "Save this task as daily-report", and later "Run daily-report". It asks for text that changes each time.
@@ -35,7 +39,11 @@ By default it asks before PowerShell commands, before it writes, moves or delete
 
 While the microphone is on, you can say **"No"** to any question. Saying **"Allow"** works for sending, publishing and Enter only. Paying, deleting, commands and programs need a click, because a video or another person could also say "allow".
 
-It recognizes risky buttons by their names, so it can miss one with an unusual name or only a picture. Keep watching.
+It recognizes risky buttons by their names. Gemini also has to say for every step whether it pays, sends, deletes, runs a command or is safe, and the stricter of the two counts. Both can be wrong about an unusual button, so keep watching.
+
+### Checks around a click
+
+Right before a click it compares the place with the picture that Gemini saw. If another window or something else is there now, it does not click and looks again. If a click changes nothing on the screen, the steps planned after it are not done. A video or animation counts as a change, so this does not catch everything.
 
 Change this in the tray menu under **Ask me first**. "Never" removes this protection.
 
@@ -49,6 +57,7 @@ The tray menu has the common ones. The rest are in `%USERPROFILE%\.winaloftlive\
 | `hotkey` | for example `Ctrl+Alt+Space` |
 | `voice_replies` | `true`, `false` |
 | `ask_before` | `risky`, `always`, `never` |
+| `silence_ms` | How long you have to be silent before it answers, in milliseconds: `200` to `3000`. Use more if it cuts you off. |
 
 The same folder has `gemini-key.bin` (your encrypted key), `workflows` and `winaloftlive.log`.
 

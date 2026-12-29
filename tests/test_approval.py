@@ -91,7 +91,7 @@ class _Case:
         self.actions = Actions(toolbox, self.desktop, ask=ask, ask_before=lambda: mode)
 
     def press(self):
-        call = self.actions.run("BackgroundClick", {"name": "x"}, FRAME, threading.Event())
+        call = self.actions.run("BackgroundClick", {"name": "x", "risk": "safe"}, FRAME, threading.Event())
         return asyncio.run(call)
 
     @property

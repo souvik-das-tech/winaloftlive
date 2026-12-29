@@ -1490,6 +1490,11 @@ class Desktop:
             "process": (_window_process_name(window) if window else "") or "",
         }
 
+    @staticmethod
+    def process_of(window: int) -> str:
+        """Return the program behind a window, such as "chrome", or an empty string."""
+        return (_window_process_name(window) or "").casefold().removesuffix(".exe")
+
     def _background_target(self, label: int) -> background_press.Target:
         """Return the window, place and name behind a label of the last capture."""
         if self.desktop_state is None:

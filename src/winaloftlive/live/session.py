@@ -21,7 +21,10 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
 from winaloftlive.live.actions import Actions, describe
-from winaloftlive.live.prompt import ASK_AGAIN, NEXT_STEP, SAME_AGAIN, instructions
+from winaloftlive.live.prompt import (
+    ASK_AGAIN, NEXT_STEP, NO_CHANGE, NOT_SENT, SAME_AGAIN, instructions,
+)  # fmt: skip
+from winaloftlive.live import check, local
 from winaloftlive.live.screen import Camera, Frame
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,9 @@ ANSWER_SECONDS = 40.0
 MAX_ROUNDS = 40
 #: Listening ends by itself after this long without a word.
 QUIET_SECONDS = 180.0
+#: Silence after which Gemini takes a spoken request as complete.
+SILENCE_MS = 500
+_SILENCE_RANGE = 200, 3000
 #: An idle connection is closed after this long.
 IDLE_SECONDS = 120.0
 
@@ -67,6 +73,14 @@ class Listener(Protocol):
 
     def on_listening(self, listening: bool) -> None:
         """The microphone should be open or closed."""
+
+
+def _is_visible_click(name: str, args: dict[str, Any]) -> bool:
+    """Return whether the picture should change after this call."""
+    if name == "BackgroundClick":
+        # The window may be covered, and then the picture shows nothing.
+        return args.get("window_name") is None and args.get("label") is None
+    return name == "MultiSelect" or (name == "Click" and args.get("clicks", 1) != 0)
 
 
 class SessionError(Exception):
@@ -125,8 +139,10 @@ class LiveSession:
 
     def __init__(
         self, *, key: str, model: str, actions: Actions, tools: list[dict[str, Any]],
-        camera: Camera, listener: Listener,
+        camera: Camera, listener: Listener, silence_ms: int = SILENCE_MS,
     ) -> None:
+        low, high = _SILENCE_RANGE
+        self._silence_ms = min(high, max(low, silence_ms))
         self._key = key
         self._model = model
         self._actions = actions
@@ -176,6 +192,9 @@ class LiveSession:
                 # Alone, "Allow" is often heard as "Hello".
                 "inputAudioTranscription": {"adaptationPhrases": ["Allow", "No"]},
                 "outputAudioTranscription": {},
+                "realtimeInputConfig": {
+                    "automaticActivityDetection": {"silenceDurationMs": self._silence_ms}
+                },
                 "contextWindowCompression": {"slidingWindow": {}},
                 "sessionResumption": {"handle": self._handle} if self._handle else {},
                 "tools": [{"functionDeclarations": self._tools}],
@@ -297,6 +316,10 @@ class LiveSession:
         interrupts = self._turn is not None
         self._drop_turn()
         self._ui.on_hush()
+        # After an interruption Gemini may still be busy, so it should hear the new request.
+        command = None if interrupts else local.parse(text)
+        if command and await self._quick(text, command):
+            return
         turn = self._begin(asked=text)
         # The request that this one replaces ends with an "interrupted" of its own.
         turn.handed = interrupts
@@ -312,6 +335,22 @@ class LiveSession:
         self._show("thinking")
         self._expect_answer()
         await self._send_turn(text, frame)
+
+    async def _quick(self, text: str, command: local.Command) -> bool:
+        """Do a simple command without Gemini. Return False if Gemini has to do it."""
+        turn = self._begin(asked=text)
+        self._cancel_deadline()  # A question may stay open for longer.
+        turn.pending = {"local"}
+        turn.task = asyncio.current_task()
+        self._show("working")
+        reply = await self._actions.quick(command, turn.stop)
+        if self._turn is not turn:
+            return True
+        if reply is None:
+            self._turn = None
+            return False
+        self._finish(turn, reply)
+        return True
 
     async def listen(self) -> None:
         """Open the microphone and start the live picture."""
@@ -648,21 +687,38 @@ class LiveSession:
         try:
             before = await asyncio.to_thread(self._camera.grab)
             view = self._frame or before
+            latest = before
             results = []
-            for call in calls:
+            for number, call in enumerate(calls):
                 name, args = str(call.get("name")), dict(call.get("args") or {})
                 self._show("working")
                 self._ui.on_step(describe(name, args))
                 output = await self._actions.run(name, args, view, turn.stop)
                 if self._turn is not turn:
                     return
-                results.append((call, output))
+                rest = calls[number + 1:]
                 if output.startswith(("Error", "Not done")):
                     # Later calls counted on this one.
-                    results += [(rest, "Not done: an earlier step failed.")
-                                for rest in calls[len(results):]]
+                    results.append((call, output))
+                    results += [(later, "Not done: an earlier step failed.") for later in rest]
+                    after = await asyncio.to_thread(self._camera.settled)
                     break
-            after = await asyncio.to_thread(self._camera.settled)
+                click = _is_visible_click(name, args)
+                if click:
+                    after = await asyncio.to_thread(self._camera.after_click, latest)
+                elif not rest or any(_is_visible_click(str(later.get("name")),
+                                                       later.get("args") or {}) for later in rest):
+                    after = await asyncio.to_thread(self._camera.settled)
+                else:
+                    after = latest
+                if self._turn is not turn:
+                    return
+                if click and after.looks_like(latest) and not check.confirmed(output):
+                    results.append((call, f"{output} {NO_CHANGE}"))
+                    results += [(later, NOT_SENT) for later in rest]
+                    break
+                results.append((call, output))
+                latest = after
             if self._turn is not turn:
                 return
             turn.rounds += 1

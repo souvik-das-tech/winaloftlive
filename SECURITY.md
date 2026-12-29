@@ -8,7 +8,7 @@ Please do not open a public issue for a security problem. Use [Report a vulnerab
 
 WinAloftLive has the same rights as your Windows user. It can read and change your files, run PowerShell commands and use every program you are signed in to. There is no sandbox and no undo.
 
-- It asks before steps it recognizes as risky. This is a help, not a guarantee: it judges mostly by names of buttons and by the kind of command.
+- It asks before steps it recognizes as risky. This is a help, not a guarantee: it judges by names of buttons, by the kind of command and by what Gemini says that a step does.
 - Text on a web page, in a mail or in a file can try to give the model instructions ("prompt injection"). Be careful with content you do not trust.
 - Do not run it as administrator, and do not switch the questions off on a PC that matters.
 

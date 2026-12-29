@@ -25,6 +25,8 @@ class Settings:
     voice_replies: bool = False
     #: When to ask first: risky, always or never.
     ask_before: str = RISKY
+    #: Milliseconds of silence that end a spoken request.
+    silence_ms: int = 500
     bar_x: int | None = None
     bar_y: int | None = None
 
