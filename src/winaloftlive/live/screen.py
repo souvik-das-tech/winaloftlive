@@ -1,0 +1,111 @@
+"""Pictures of the screen for the live stream."""
+
+from __future__ import annotations
+
+import io
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+import win32api
+import win32con
+import win32gui
+from PIL import Image, ImageDraw
+
+from winaloftlive.desktop import screenshot
+from winaloftlive.uia import Rect
+
+#: Gemini scales larger pictures down anyway.
+MAX_SIDE = 1536
+JPEG_QUALITY = 78
+#: Mean brightness change (0-255) in any tile that counts as "something changed".
+_CHANGE = 3.0
+
+
+def draw_pointer(image: Image.Image, x: int, y: int) -> None:
+    """Captures leave the mouse pointer out, but people point with it."""
+    shape = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
+    ImageDraw.Draw(image).polygon(
+        [(x + dx, y + dy) for dx, dy in shape], fill="white", outline="black"
+    )
+
+
+@dataclass(frozen=True)
+class Frame:
+    """One picture of one display."""
+
+    jpeg: bytes
+    rect: tuple[int, int, int, int]
+    tiles: np.ndarray = field(repr=False, compare=False)
+
+    def to_pixels(self, x: float, y: float) -> list[int]:
+        """Turn a position on the 0-1000 grid into screen pixels.
+
+        Raises:
+            ValueError: The position is outside of the grid.
+        """
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            raise ValueError(f"({x}, {y}) is off the screen. x and y go from 0 to 1000.")
+        left, top, right, bottom = self.rect
+        return [
+            left + min(round(x / 1000 * (right - left)), right - left - 1),
+            top + min(round(y / 1000 * (bottom - top)), bottom - top - 1),
+        ]
+
+    def looks_like(self, other: Frame | None) -> bool:
+        """Return whether both show the same thing, give or take a blinking caret."""
+        return (
+            other is not None
+            and self.rect == other.rect
+            and float(np.abs(self.tiles - other.tiles).max()) < _CHANGE
+        )
+
+
+def _tiles(image: Image.Image) -> np.ndarray:
+    return np.asarray(image.convert("L").resize((96, 54), Image.Resampling.BOX), dtype=np.float32)
+
+
+class Camera:
+    """Takes pictures of the display that the user works on."""
+
+    def __init__(self, work_window: Callable[[], int] = win32gui.GetForegroundWindow) -> None:
+        self._work_window = work_window
+
+    def display(self) -> tuple[int, int, int, int]:
+        """Return the bounds of the display with the active window."""
+        window = self._work_window()
+        if window and win32gui.IsWindow(window) and not win32gui.IsIconic(window):
+            monitor = win32api.MonitorFromWindow(window, win32con.MONITOR_DEFAULTTONEAREST)
+        else:
+            monitor = win32api.MonitorFromPoint(
+                win32api.GetCursorPos(), win32con.MONITOR_DEFAULTTONEAREST
+            )
+        return tuple(win32api.GetMonitorInfo(monitor)["Monitor"])
+
+    def grab(self) -> Frame:
+        """Take one picture now."""
+        rect = self.display()
+        image, _ = screenshot.capture(Rect(*rect))
+        image = image.convert("RGB")
+        x, y = win32api.GetCursorPos()
+        if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+            draw_pointer(image, x - rect[0], y - rect[1])
+        tiles = _tiles(image)
+        image.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=JPEG_QUALITY)
+        return Frame(buffer.getvalue(), rect, tiles)
+
+    def settled(self, longest: float = 1.6, pause: float = 0.18) -> Frame:
+        """Wait until the screen stops moving, then return the picture."""
+        deadline = time.monotonic() + longest
+        time.sleep(pause)
+        frame = self.grab()
+        while time.monotonic() < deadline:
+            time.sleep(pause)
+            latest = self.grab()
+            if latest.looks_like(frame):
+                return latest
+            frame = latest
+        return frame

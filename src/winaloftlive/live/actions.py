@@ -1,0 +1,366 @@
+"""What Gemini may do: the desktop tools in the shape that the live model handles best.
+
+Gemini points at a 0-1000 grid over the picture, while the tools take screen pixels. Models also
+mix up [x, y] and [y, x] lists. So the model gets plain ``x`` and ``y``, converted here.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Any
+
+from winaloftlive.desktop import approval, pointer_overlay
+from winaloftlive.desktop.control import current_stop
+from winaloftlive.live.gate import Gate, Question
+from winaloftlive.live.screen import Frame
+from winaloftlive.toolkit import NotAllowed, Toolbox
+from winaloftlive.workflow.recorder import recorder
+
+logger = logging.getLogger(__name__)
+
+MAX_OUTPUT = 16_000
+
+_X = "Horizontal position in the latest screen picture: 0 is the left edge, 1000 the right."
+_Y = "Vertical position in the latest screen picture: 0 is the top edge, 1000 the bottom."
+_LABEL = "Number of a control from the last Snapshot, instead of x and y."
+
+
+@dataclass(frozen=True)
+class Shape:
+    """How one tool differs from its Python signature when Gemini sees it."""
+
+    description: str | None = None
+    hide: frozenset[str] = frozenset()
+    #: Tool argument -> names of the x and y that replace it.
+    points: dict[str, tuple[str, str]] = field(default_factory=dict)
+    enums: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    #: The tool gets the bounds of the display in the picture as ``display``.
+    display: bool = False
+
+
+_AT = {"loc": ("x", "y")}
+SHAPES: dict[str, Shape] = {
+    "App": Shape(
+        "Open or switch to an app. mode=launch starts an app by its Start menu name, "
+        "mode=switch brings an open window to the front, mode=launch_executable runs a program "
+        "by full path.",
+        hide=frozenset({"window_loc", "window_size"}),
+        enums={"mode": ("launch", "switch", "launch_executable")},
+    ),
+    "Snapshot": Shape(),
+    "Click": Shape(
+        "Click at x, y or on a label. clicks=2 opens files, folders and desktop icons; clicks=0 "
+        "only hovers.",
+        points=_AT,
+    ),
+    "Type": Shape(
+        "Type text. With x, y or label it clicks that field first; without, the text goes where "
+        "the keyboard focus is. clear=true empties the field first, press_enter=true submits.",
+        points=_AT,
+    ),
+    "BackgroundClick": Shape(
+        "Press a button, link, checkbox, tab, menu or list item without the owner's mouse and "
+        "keyboard, also in a covered window. The owner sees a blue pointer there. Give one of: "
+        "x and y; label; or name, the control's exact text. window_name picks the window for a "
+        "position or a name. One left click only: use Click for a double or right click, and "
+        "where this one says it can't.",
+        points=_AT,
+    ),
+    "BackgroundType": Shape(
+        "Put text into a text box without the owner's mouse and keyboard, also in a covered "
+        "window. Give one of: x and y; label; or name, the box's exact name. window_name picks "
+        "the window for a position or a name. The text goes at the end; clear=true replaces what "
+        "is there, press_enter=true submits. The result says what the box holds afterwards. Use "
+        "Type where this one says it can't.",
+        points=_AT,
+    ),
+    "ShowNumbers": Shape(),
+    "Mark": Shape(
+        "Show the owner something on their screen, when they ask where something is or how to do "
+        "it themselves. Nothing is clicked. kind=label puts a few words with an arrow at x, y; "
+        "kind=box frames an area from corner x, y to corner x2, y2; kind=line underlines from "
+        "x, y to x2, y2. Instead of positions, label takes a control of the last Snapshot, "
+        "which is more exact. Write text in the owner's language. Several marks can be up.",
+        points={"loc": ("x", "y"), "to": ("x2", "y2")},
+    ),
+    "CopyScreen": Shape(
+        "Copy a part of the screen as a picture to the clipboard: from corner x, y to corner "
+        "x2, y2, or whole_screen=true. The bar is never in it.",
+        points={"loc": ("x", "y"), "to": ("x2", "y2")},
+        hide=frozenset({"display"}),
+        display=True,
+    ),
+    "Scroll": Shape("Scroll at x, y. wheel_times=5 is about half a page.", points=_AT),
+    "Move": Shape(
+        "Move the pointer to x, y. drag=true drags there, from from_x, from_y if given.",
+        points={"loc": ("x", "y"), "from_loc": ("from_x", "from_y")},
+    ),
+    "Shortcut": Shape("Press a key or key combination such as enter, ctrl+c, alt+tab or win+r."),
+    "MultiSelect": Shape("Select several items by their Snapshot labels.", hide=frozenset({"locs"})),
+    "WaitFor": Shape(),
+    "Wait": Shape(),
+    "Clipboard": Shape(),
+    "PowerShell": Shape(),
+    "FileSystem": Shape(),
+    "Process": Shape(),
+    "Registry": Shape(),
+    "Scrape": Shape(),
+    "Workflow": Shape(),
+    "Notification": Shape(hide=frozenset({"app_id"})),
+}
+_POINTER_TOOLS = frozenset({"Click", "Type", "Scroll", "Move", "MultiSelect"})
+_BACKGROUND_TOOLS = frozenset({"BackgroundClick", "BackgroundType"})
+_INPUT_TOOLS = _POINTER_TOOLS | _BACKGROUND_TOOLS | {
+    "Shortcut", "Snapshot", "ShowNumbers", "WaitFor",
+}  # fmt: skip
+
+
+def _simplify(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop the looser alternatives that the tools accept but the model should not use."""
+    options = [item for item in schema.pop("anyOf", []) if item.get("type") != "null"]
+    if len(options) > 1:
+        options = [item for item in options if item.get("type") != "string"] or options
+    if options:
+        numbers = [item for item in options if item.get("type") in ("integer", "number")]
+        schema.update(numbers[-1] if len(numbers) == len(options) else options[0])
+    schema.pop("title", None)
+    if schema.get("default", ...) is None:
+        del schema["default"]
+    return schema
+
+
+def declarations(toolbox: Toolbox) -> list[dict[str, Any]]:
+    """Return the function declarations for the live session."""
+    result = []
+    for name, shape in SHAPES.items():
+        tool = toolbox.tools[name]
+        schema = deepcopy(tool.schema())
+        properties: dict[str, Any] = {}
+        for argument, spec in schema.get("properties", {}).items():
+            if argument in shape.hide:
+                continue
+            if argument in shape.points:
+                x, y = shape.points[argument]
+                properties[x] = {"type": "integer", "description": _X}
+                properties[y] = {"type": "integer", "description": _Y}
+                continue
+            spec = _simplify(spec)
+            if argument in shape.enums:
+                spec["enum"] = list(shape.enums[argument])
+            if argument == "label":
+                spec["description"] = _LABEL
+            properties[argument] = spec
+        parameters: dict[str, Any] = {"type": "object", "properties": properties}
+        required = [item for item in schema.get("required", []) if item in properties]
+        if required:
+            parameters["required"] = required
+        result.append(
+            {
+                "name": name,
+                "description": shape.description or tool.description,
+                "parametersJsonSchema": parameters,
+                "behavior": "NON_BLOCKING",
+            }
+        )
+    return result
+
+
+_WORKFLOW_WORDS = {
+    "list": ("Looking at your workflows", ""),
+    "record_start": ("Getting ready to watch", ""),
+    "record_stop": ("Reading what you showed", ""),
+}
+
+
+def describe(name: str, args: dict[str, Any]) -> str:
+    """Return a few words on what is happening, for the bar."""
+    first = {
+        "App": ("Opening", args.get("name") or os.path.basename(str(args.get("executable") or ""))),
+        "Type": ("Typing", args.get("text")),
+        "BackgroundType": ("Typing", args.get("text")),
+        "Workflow": _WORKFLOW_WORDS.get(str(args.get("mode")), ("Workflow", args.get("name"))),
+        "Shortcut": ("Pressing", args.get("shortcut")),
+        "Scroll": ("Scrolling", args.get("direction") or "down"),
+        "Scrape": ("Reading", args.get("url")),
+        "FileSystem": ("Files:", args.get("mode")),
+        "Clipboard": ("Clipboard:", args.get("mode")),
+        "Process": ("Programs:", args.get("mode")),
+        "Registry": ("Registry:", args.get("mode")),
+    }
+    fixed = {
+        "Click": "Clicking",
+        "BackgroundClick": "Clicking",
+        "ShowNumbers": "Showing numbers",
+        "Mark": "Showing you",
+        "CopyScreen": "Copying the screen",
+        "Move": "Moving the pointer",
+        "Snapshot": "Reading the window",
+        "MultiSelect": "Selecting",
+        "PowerShell": "Running a command",
+        "Notification": "Showing a notification",
+        "Wait": "Waiting",
+        "WaitFor": "Waiting",
+    }
+    if name in fixed:
+        return fixed[name]
+    verb, what = first.get(name, (name, ""))
+    text = " ".join(f"{verb} {what or ''}".split())
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
+#: They change nothing, so the same button after them is still the same press.
+_LOOKING_TOOLS = frozenset(
+    {"Snapshot", "ShowNumbers", "Wait", "WaitFor", "Scrape", "Mark", "CopyScreen", "Notification"}
+)
+
+
+class Actions:
+    """Runs the calls that Gemini makes."""
+
+    def __init__(
+        self,
+        toolbox: Toolbox,
+        desktop: Any,
+        *,
+        ask: Callable[[Question], Awaitable[str]],
+        ask_before: Callable[[], str],
+        before_input: Callable[[], None] = lambda: None,
+        clear_way: Callable[[list[list[int]]], AbstractContextManager[Any]] = lambda _: nullcontext(),
+    ) -> None:
+        """Bind the tools to the screen and the person in front of it.
+
+        Args:
+            toolbox: The tools.
+            desktop: The desktop that knows where the labels of the last Snapshot are.
+            ask: Shows a question and waits. Returns allow, deny or timeout.
+            ask_before: When to ask: risky, always or never.
+            before_input: Gives the keyboard focus back to the user's window.
+            clear_way: Lets clicks at these points pass through the bar.
+        """
+        self.toolbox = toolbox
+        self.desktop = desktop
+        self._ask = ask
+        self._gate = Gate(desktop, ask_before)
+        self._before_input = before_input
+        self._clear_way = clear_way
+        #: What was sent last, and for which request, until something else happens.
+        self._sent: tuple[object, Question] | None = None
+        toolbox.host = self
+
+    def prepare(self, name: str, args: dict[str, Any], frame: Frame) -> dict[str, Any]:
+        """Turn the model's arguments into those of the tool.
+
+        Raises:
+            ValueError: Something is missing, unknown or off the screen.
+        """
+        shape = SHAPES.get(name)
+        if shape is None:
+            raise ValueError(f"There is no tool {name}.")
+        args = {key: value for key, value in args.items() if value is not None}
+        for hidden in shape.hide | shape.points.keys():
+            if hidden in args:
+                raise ValueError(f"{name} has no argument {hidden}.")
+        for argument, (x, y) in shape.points.items():
+            if (x in args) != (y in args):
+                raise ValueError(f"Give both {x} and {y}.")
+            if x in args:
+                args[argument] = frame.to_pixels(float(args.pop(x)), float(args.pop(y)))
+        # The background tools need the window and the name behind a label too.
+        if name not in _BACKGROUND_TOOLS | {"Mark"} and "loc" in shape.points and "label" in args:
+            label = int(args.pop("label"))
+            if self.desktop.desktop_state is None:
+                raise ValueError("There are no labels yet. Call Snapshot first.")
+            args["loc"] = list(self.desktop.get_coordinates_from_label(label))
+        if shape.display:
+            args["display"] = list(frame.rect)
+        return args
+
+    async def run(
+        self, name: str, args: dict[str, Any], frame: Frame, stop: threading.Event
+    ) -> str:
+        """Run one call and return what to tell the model. Never raises for a failed tool."""
+        current_stop.set(stop)
+        try:
+            text = await self.step(name, self.prepare(name, args, frame))
+        except NotAllowed as error:
+            return f"Not done: {error}"
+        except Exception as error:
+            logger.warning("%s failed: %s: %.200s", name, type(error).__name__, error)
+            return f"Error: {error}"
+        logger.info("%s ran", name)
+        return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT] + "\n[Cut here.]"
+
+    async def step(self, name: str, args: dict[str, Any]) -> str:
+        """Run one tool with its own arguments, and ask the user first where needed.
+
+        Raises:
+            NotAllowed: The user did not say yes.
+            Exception: The tool failed.
+        """
+        if name != "Workflow" and recorder.running():
+            raise NotAllowed(
+                "The owner is showing you steps right now. When they are finished, call Workflow "
+                "with mode=record_stop first."
+            )
+        points = [args[key] for key in ("loc", "from_loc") if key in args]
+        if name not in _POINTER_TOOLS | _BACKGROUND_TOOLS:
+            points = []
+        question = await self._look(name, args, points)
+        if question and self._sent and self._sent[0] is current_stop.get():
+            if self._sent[1] == question:
+                raise NotAllowed(
+                    "You pressed this for the same request already, and it worked even if nothing "
+                    "changed on the screen. A second time could send twice. Tell the owner it is done."
+                )
+        if question:
+            await self.confirm(question)
+            # The screen can change while the user is reading.
+            if await self._look(name, args, points) != question:
+                raise NotAllowed(
+                    "The screen changed while the owner was asked. Look at it again first."
+                )
+        if name in _POINTER_TOOLS | _BACKGROUND_TOOLS | {"Shortcut", "App"}:
+            pointer_overlay.clear_marks()  # What they point at is about to change.
+        approved = approval.approved_target.set(question.target if question else None)
+        gated = approval.gated.set(not self._gate.off)
+        try:
+            with self._clear_way(points):
+                output = await self.toolbox.tools[name].call(args)
+        finally:
+            approval.gated.reset(gated)
+            approval.approved_target.reset(approved)
+        if question and question.effect in (approval.SEND, approval.PAY):
+            self._sent = current_stop.get(), question
+        elif name not in _LOOKING_TOOLS:
+            self._sent = None
+        return output if isinstance(output, str) else repr(output)
+
+    async def _look(
+        self, name: str, args: dict[str, Any], points: list[list[int]]
+    ) -> Question | None:
+        """Return what to ask before this call, with the user's own window in front."""
+        if name in _INPUT_TOOLS:
+            self._before_input()
+        with self._clear_way(points):
+            return await self._gate.question(name, args)
+
+    async def confirm(self, question: Question) -> None:
+        """Ask the user.
+
+        Raises:
+            NotAllowed: The answer was no, or there was none.
+        """
+        answer = await self._ask(question)
+        if answer == "timeout":
+            raise NotAllowed("The owner did not answer in time. Tell them, and ask what they want.")
+        if answer != "allow":
+            raise NotAllowed(
+                "The owner did not allow it. Do not try it another way. "
+                "Ask what they want instead."
+            )

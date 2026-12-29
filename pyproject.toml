@@ -1,0 +1,64 @@
+[project]
+name = "winaloftlive"
+version = "1.0.0"
+description = "Talk or type to your Windows desktop. Gemini Live sees the screen and does the work."
+readme = "README.md"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE.md", "THIRD_PARTY_NOTICES.md", "LICENSES/*"]
+authors = [{ name = "WinAloftLive contributors" }]
+keywords = ["windows", "desktop-automation", "gemini", "gemini-live", "voice-assistant"]
+requires-python = ">=3.14"
+dependencies = [
+    "comtypes>=1.4.15",
+    "dxcam>=0.3.0",
+    "markdownify>=1.1.0",
+    "numpy>=2.3",
+    "pillow>=11.2.1",
+    "platformdirs>=4.3.8",
+    "psutil>=7.0.0",
+    "pydantic>=2.12",
+    "pyside6-essentials>=6.10",
+    "pywin32>=311",
+    "rapidfuzz>=4.0.1",
+    "requests>=2.33.0",
+    "sounddevice>=0.5.3",
+    "tabulate>=0.9.0",
+    "websockets>=15",
+]
+
+[project.urls]
+Homepage = "https://github.com/souvik-das-tech/winaloftlive"
+Issues = "https://github.com/souvik-das-tech/winaloftlive/issues"
+
+[dependency-groups]
+build = ["pyinstaller>=6.16"]
+dev = ["ruff>=0.9.0", "pytest>=8.0.0", "pytest-asyncio>=0.24.0"]
+
+[project.gui-scripts]
+winaloftlive = "winaloftlive.__main__:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+winaloftlive = ["assets/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/winaloftlive/uia/*.py" = ["F401", "F403", "F405", "F841"]
+"src/winaloftlive/*/__init__.py" = ["F401"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

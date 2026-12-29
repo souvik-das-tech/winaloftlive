@@ -1,0 +1,108 @@
+"""App tool — launch, resize, switch applications."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Literal
+
+from winaloftlive.desktop.utils import as_int_list as _as_int_list
+from winaloftlive.toolkit import on_uia_thread
+from winaloftlive.powershell.service import _prepare_env
+from winaloftlive.tools.filesystem import _resolve_path
+
+
+def _as_args(value: list[str] | str | None) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        args = value
+    else:
+        args = json.loads(value)
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("args must be a list of strings")
+    return args
+
+
+def _resolve_executable(executable: str) -> Path:
+    path = Path(_resolve_path(executable, os.getcwd(), "executable")).resolve()
+    if not path.is_file():
+        raise ValueError(f"Executable does not exist: {path}")
+    return path
+
+
+def _resolve_cwd(cwd: str | None) -> Path | None:
+    if cwd is None:
+        return None
+    path = Path(_resolve_path(cwd, os.getcwd(), "cwd")).resolve()
+    if not path.is_dir():
+        raise ValueError(f"Working directory does not exist: {path}")
+    return path
+
+
+def _launch_executable(
+    executable: str,
+    args: list[str] | str | None,
+    cwd: str | None,
+) -> str:
+    resolved_executable = _resolve_executable(executable)
+    resolved_cwd = _resolve_cwd(cwd)
+    resolved_args = _as_args(args)
+
+    process = subprocess.Popen(
+        [str(resolved_executable), *resolved_args],
+        cwd=str(resolved_cwd) if resolved_cwd is not None else None,
+        # As for a PowerShell command: a client may pass only some variables on to the server,
+        # and a PYTHONHOME that uv has set for the server breaks every other Python (#350).
+        env=_prepare_env(),
+        shell=False,
+        # A console program gets a window of its own, as from the Start Menu. Otherwise it shares
+        # the server's console, which is usually hidden, and stops with it.
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+        close_fds=True,
+    )
+    return json.dumps(
+        {
+            "pid": process.pid,
+            "executable": str(resolved_executable),
+            "args": resolved_args,
+            "cwd": str(resolved_cwd) if resolved_cwd is not None else None,
+        },
+        indent=2,
+    )
+
+
+def register(toolbox, *, get_desktop):
+    @toolbox.tool(
+        name="App",
+        description=(
+            "Open, switch to, or resize an application. Keywords: open, start, launch, program, application, window, focus, resize. Modes: 'launch' (Start Menu name), 'launch_executable' (executable path plus argv and optional cwd), 'switch' (focus a window), 'resize'. Prefer background launches; ask before an action known to take focus from the user, unless they already agreed."
+        ),
+    )
+    @on_uia_thread
+    def app_tool(
+        mode: Literal["launch", "launch_executable", "resize", "switch"] = "launch",
+        name: str | None = None,
+        window_loc: list[int] | str | None = None,
+        window_size: list[int] | str | None = None,
+        executable: str | None = None,
+        args: list[str] | str | None = None,
+        cwd: str | None = None,
+    ):
+        exact_launch_inputs = (executable, args, cwd)
+        if mode != "launch_executable" and any(value is not None for value in exact_launch_inputs):
+            raise ValueError('executable, args, and cwd require mode="launch_executable"')
+
+        if mode == "launch_executable":
+            if executable is None:
+                raise ValueError('executable is required for mode="launch_executable"')
+            if name is not None or window_loc is not None or window_size is not None:
+                raise ValueError(
+                    "name, window_loc, and window_size are not supported for "
+                    'mode="launch_executable"'
+                )
+            return _launch_executable(executable, args, cwd)
+
+        window_loc = _as_int_list(window_loc, "window_loc")
+        window_size = _as_int_list(window_size, "window_size")
+        return get_desktop().app(mode, name, window_loc, window_size)

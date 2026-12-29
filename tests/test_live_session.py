@@ -1,0 +1,273 @@
+"""The conversation, without a network: messages in, messages and steps out."""
+
+import asyncio
+
+import numpy as np
+
+from winaloftlive.live.screen import Frame
+from winaloftlive.live.session import LiveSession
+
+
+class FakeCamera:
+    def __init__(self):
+        self.shots = 0
+
+    def grab(self):
+        self.shots += 1
+        tiles = np.full((54, 96), self.shots * 10, dtype=np.float32)
+        return Frame(b"jpeg", (0, 0, 100, 100), tiles)
+
+    settled = grab
+
+
+class FakeActions:
+    def __init__(self, output="Done."):
+        self.calls = []
+        self.output = output
+        self.hold = None
+
+    async def run(self, name, args, frame, stop):
+        self.calls.append((name, args))
+        if self.hold:
+            await self.hold.wait()
+        return self.output
+
+
+class FakeBar:
+    def __init__(self):
+        self.log = []
+
+    def __getattr__(self, name):
+        return lambda *args: self.log.append((name, *args))
+
+    def replies(self):
+        return [entry[1] for entry in self.log if entry[0] == "on_reply" and entry[2]]
+
+
+class Offline(LiveSession):
+    """A session that is always connected and keeps what it sends."""
+
+    def __init__(self, actions):
+        self.bar = FakeBar()
+        self.sent = []
+        super().__init__(
+            key="k", model="m", actions=actions, tools=[], camera=FakeCamera(), listener=self.bar
+        )
+
+    async def _open(self):
+        self._ready.set()
+
+    async def _send(self, message):
+        self.sent.append(message)
+
+    async def get(self, **message):
+        await self._receive(message)
+        for _ in range(3):
+            await asyncio.sleep(0.02)
+
+    def turns(self):
+        return [m["clientContent"]["turns"][0]["parts"][1]["text"] for m in self.sent
+                if "clientContent" in m]
+
+    def outputs(self):
+        return [r["response"]["output"] for m in self.sent if "toolResponse" in m
+                for r in m["toolResponse"]["functionResponses"]]
+
+
+def call(number, name="Click", **args):
+    return {"functionCalls": [{"id": str(number), "name": name, "args": args}]}
+
+
+async def test_typed_request_runs_a_step_and_answers():
+    actions = FakeActions()
+    session = Offline(actions)
+    await session.ask("press save")
+    await session.get(toolCall=call(1, x=1, y=2))
+    await session.get(serverContent={"turnComplete": True})
+    assert session.bar.replies() == []
+    await session.get(serverContent={"outputTranscription": {"text": "Saved."}})
+    await session.get(serverContent={"turnComplete": True})
+    assert actions.calls == [("Click", {"x": 1, "y": 2})]
+    assert session.outputs() == ["Done."]
+    assert len(session.turns()) == 2
+    assert session.bar.replies() == ["Saved."]
+
+
+async def test_nothing_runs_without_a_request():
+    actions = FakeActions()
+    session = Offline(actions)
+    await session.get(toolCall=call(1))
+    assert actions.calls == []
+
+
+async def test_the_same_call_never_runs_twice():
+    actions = FakeActions()
+    session = Offline(actions)
+    await session.ask("go")
+    await session.get(toolCall=call(1))
+    await session.get(toolCall=call(1))
+    assert len(actions.calls) == 1
+
+
+async def test_a_call_during_a_step_is_turned_down():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    await session.ask("go")
+    await session.get(toolCall=call(1))
+    await session.get(toolCall=call(2))
+    assert len(actions.calls) == 1
+    assert session.outputs()[0].startswith("Not done")
+
+
+async def test_later_calls_do_not_run_after_a_failure():
+    actions = FakeActions("Error: gone")
+    session = Offline(actions)
+    await session.ask("go")
+    calls = call(1)["functionCalls"] + call(2)["functionCalls"]
+    await session.get(toolCall={"functionCalls": calls})
+    assert len(actions.calls) == 1
+    assert session.outputs() == ["Error: gone", "Not done: an earlier step failed."]
+
+
+async def test_stop_ends_the_running_step():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    await session.ask("go")
+    await session.get(toolCall=call(1))
+    turn = session._turn
+    await session.stop()
+    assert turn.stop.is_set()
+    assert session._turn is None
+    assert session.outputs() == []
+
+
+async def busy_listening():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    session.listening = True
+    await session.get(serverContent={"inputTranscription": {"text": "fill the form"}})
+    await session.get(toolCall=call(1))
+    return session, actions
+
+
+async def test_a_noise_does_not_stop_the_work():
+    session, actions = await busy_listening()
+    await session.get(voiceActivity={"type": "ACTIVITY_START"})
+    await session.get(serverContent={"interrupted": True})
+    await session.get(voiceActivity={"type": "ACTIVITY_END"})
+    actions.hold.set()
+    await session.get()
+    assert session.outputs() == ["Done."]
+    assert len(session.turns()) == 1
+
+
+async def test_new_words_stop_the_work_and_close_the_open_call():
+    session, _ = await busy_listening()
+    old = session._turn
+    await session.get(voiceActivity={"type": "ACTIVITY_START"})
+    await session.get(serverContent={"inputTranscription": {"text": "no, wait"}})
+    assert old.stop.is_set()
+    assert session._turn.heard == "no, wait"
+    assert session.outputs()[0].startswith("Stopped halfway")
+
+
+async def test_a_call_before_the_transcript_still_runs():
+    actions = FakeActions()
+    session = Offline(actions)
+    session.listening = True
+    await session.get(voiceActivity={"type": "ACTIVITY_START"})
+    await session.get(voiceActivity={"type": "ACTIVITY_END"})
+    await session.get(toolCall=call(1))
+    assert len(actions.calls) == 1
+
+
+async def test_a_noise_alone_gets_no_answer():
+    session = Offline(FakeActions())
+    session.listening = True
+    await session.get(voiceActivity={"type": "ACTIVITY_START"})
+    await session.get(voiceActivity={"type": "ACTIVITY_END"})
+    await session.get(serverContent={"turnComplete": True})
+    assert session._turn is None
+    assert session.bar.replies() == [] and session.turns() == []
+
+
+async def test_a_lost_answer_is_asked_for_again():
+    session = Offline(FakeActions())
+    await session.ask("go")
+    await session.get(serverContent={"turnComplete": True})
+    assert session.turns() == ["go", "go"]
+    assert session.bar.replies() == []
+
+
+async def test_speech_starts_a_request_only_while_listening():
+    session = Offline(FakeActions())
+    heard = {"inputTranscription": {"text": "hello"}}
+    await session.get(serverContent=heard)
+    assert session._turn is None
+    session.listening = True
+    await session.get(serverContent=heard)
+    assert session._turn.heard == "hello"
+
+
+async def answered_aloud():
+    session, actions = await busy_with_question()
+    await session.get(serverContent={"inputTranscription": {"text": "No."}})
+    return session, actions
+
+
+async def busy_with_question():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    session.listening = True
+    await session.ask("delete it")
+    await session.get(toolCall=call(1))
+    await session.get(serverContent={"turnComplete": True})
+    session.words = []
+    session.take_words = session.words.append
+    return session, actions
+
+
+async def test_words_during_a_question_answer_it_and_keep_the_work():
+    session, actions = await answered_aloud()
+    assert session.words == ["No."]
+    assert session._turn.asked == "delete it"
+    assert not session._turn.stop.is_set()
+
+
+async def test_what_gemini_says_to_a_spoken_answer_is_not_the_reply():
+    session, actions = await answered_aloud()
+    await session.get(serverContent={"outputTranscription": {"text": "Did you mean"}})
+    session.take_words = None
+    actions.hold.set()
+    await asyncio.sleep(0.05)
+    await session.get(serverContent={"outputTranscription": {"text": " something"}})
+    await session.get(serverContent={"interrupted": True})
+    await session.get(serverContent={"turnComplete": True})
+    assert session.bar.replies() == []
+    await session.get(serverContent={"outputTranscription": {"text": "Not deleted."}})
+    await session.get(serverContent={"turnComplete": True})
+    assert session.bar.replies() == ["Not deleted."]
+
+
+async def test_a_message_that_was_cut_off_may_never_end():
+    session, actions = await answered_aloud()
+    await session.get(serverContent={"outputTranscription": {"text": "Did you mean"}})
+    session.take_words = None
+    actions.hold.set()
+    await asyncio.sleep(0.05)
+    await session.get(serverContent={"interrupted": True})
+    await session.get(serverContent={"outputTranscription": {"text": "Not deleted."}})
+    await session.get(serverContent={"turnComplete": True})
+    assert session.bar.replies() == ["Not deleted."]
+
+
+async def test_notes_to_itself_are_left_out_of_the_reply():
+    session = Offline(FakeActions())
+    await session.ask("hi")
+    await session.get(serverContent={"outputTranscription": {"text": "Hello._thought\nI should"}})
+    await session.get(serverContent={"turnComplete": True})
+    assert session.bar.replies() == ["Hello."]
