@@ -27,7 +27,7 @@ import win32gui
 import win32process
 from comtypes import COMError
 
-from winaloftlive.desktop.background_press import Finder, PressError, is_page_window
+from winaloftlive.desktop.background_press import Finder, NotStarted, PressError, is_page_window
 from winaloftlive.uia.enums import ControlType, PatternId, PropertyId
 
 MAX_TEXT = 5000
@@ -177,7 +177,7 @@ class TextFinder(Finder):
     def press(self, element: Any, action: str) -> str:
         """Type the text. Returns what the box holds afterwards."""
         if not _one_at_a_time.acquire(timeout=_FOCUS_SECONDS):
-            raise PressError("Another text is still being typed, so this one was not.")
+            raise NotStarted("Another text is still being typed, so this one was not.")
         front = win32gui.GetForegroundWindow()
         above = win32gui.GetWindow(self.window, win32con.GW_HWNDPREV)
         try:
@@ -213,9 +213,9 @@ class TextFinder(Finder):
             self._type_page(element)
         else:
             if self.press_enter:
-                raise PressError("Enter can't be pressed in this box in the background. Use Type.")
+                raise NotStarted("Enter can't be pressed in this box in the background. Use Type.")
             if secret and not self.clear:
-                raise PressError("This password box can't be added to. Pass clear=True.")
+                raise NotStarted("This password box can't be added to. Pass clear=True.")
             self._pattern(element).SetValue(self.old + self.text)
         if secret:
             return "hidden (a password box)"
@@ -275,7 +275,7 @@ class TextFinder(Finder):
         _post(self.window, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, place)
         _post(self.window, win32con.WM_LBUTTONUP, 0, place)
         if not _until(lambda: bool(element.CurrentHasKeyboardFocus)):
-            raise PressError("The box did not take the cursor, so no text was typed.")
+            raise NotStarted("The box did not take the cursor, so no text was typed.")
         self._place_cursor(element)
         units = utf16_units(self.text)
         for index, unit in enumerate(units):

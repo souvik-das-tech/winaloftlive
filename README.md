@@ -5,7 +5,7 @@ Talk or type to your Windows PC, and it does the work. WinAloftLive shows your s
 ![The bar while it works](docs/images/bar.png)
 
 - **Speak or type** in your own language, from any app, with `Ctrl+Alt+Space`.
-- **It can work in the background.** In many apps it presses buttons and fills in boxes without taking your mouse or keyboard.
+- **It has its own pointer.** In most apps it clicks, types and scrolls without taking your mouse, also in a window behind yours.
 - **It asks first** before steps it recognizes as risky, such as paying, sending, deleting or running commands.
 - **It shows you where things are.** Ask "where is the Save button?" and it points at it.
 - **It learns routines.** Save a task as a workflow, or show it the steps once.

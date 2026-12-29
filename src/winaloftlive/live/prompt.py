@@ -26,9 +26,12 @@ Working:
   label.
 - After your calls you get a new picture. Check it before the next step. Put only steps in one go
   that need no new look, such as typing and then a key.
-- Use BackgroundClick and BackgroundType for a window that is not in front, or when the owner
-  wants to keep working meanwhile: they leave the mouse and keyboard alone. In a covered window
-  the picture shows nothing, so read the result, or call Snapshot with window_name.
+- You have a pointer of your own. Leave the owner's mouse and keyboard alone: use Click, Type and
+  Scroll with a position, and press_enter instead of a separate Enter. They use your pointer and
+  take the mouse only where the app allows nothing else. Right clicks, Move, dragging and Shortcut
+  always take the mouse or keyboard, so use them only when there is no other way.
+- For a window that is covered or not in front, use BackgroundClick and BackgroundType. In a covered
+  window the picture shows nothing, so read the result, or call Snapshot with window_name.
 - If the owner asks where something is, or how to do it themselves, show it with Mark instead of
   clicking, and say it in one sentence.
 - To copy a part of the screen use CopyScreen. Do not open another app for it.

@@ -29,7 +29,7 @@ from winaloftlive.tree.host_process import (
     FOCUSED_HOST_WINDOW_NOTE,
     is_host_window,
 )
-from winaloftlive.desktop import approval, background_press, background_type, pointer_overlay
+from winaloftlive.desktop import approval, background_press, background_type, pointer_overlay, quiet
 from winaloftlive.desktop import screenshot as screenshot_capture
 from winaloftlive.desktop.control import ControlBlocked, get_controller
 from winaloftlive.desktop import window_list as win32_windows
@@ -1356,6 +1356,7 @@ class Desktop:
         loc: tuple[int, int] | None,
         name: str | None,
         window_name: str | None,
+        must_ask: bool | None = None,
         **how: Any,
     ) -> tuple[background_press.Found, background_press.Outcome, str]:
         """Find a control, show the pointer there, and have the app act on it."""
@@ -1383,8 +1384,9 @@ class Desktop:
         background_press.check_window(target.window)
 
         def before(found: background_press.Found) -> None:
-            if "open_window" not in how and approval.changed_since(found.name, found.control_type):
-                raise background_press.PressError(
+            check = "open_window" not in how if must_ask is None else must_ask
+            if check and approval.changed_since(found.name, found.control_type):
+                raise background_press.NotAsked(
                     f"This would press '{found.name}', which the user was not asked about. "
                     "Nothing was done. Look at the screen again."
                 )
@@ -1402,6 +1404,57 @@ class Desktop:
             title = win32gui.GetWindowText(now_front)
             moved = f" Another window is in front now: '{title}'."
         return outcome.found, outcome, moved
+
+    def quiet_click(self, loc: tuple[int, int], double: bool = False) -> str:
+        """Do what a left click at a point does, without the user's mouse.
+
+        Raises:
+            PressError: It can't be done this way, or the app reported a failure.
+        """
+        finder = quiet.OpenFinder if double else quiet.ClickFinder
+        found, outcome, moved = self._run_background(
+            None, loc, None, None, must_ask=not double, open_window=finder
+        )
+        what = f"{found.control_type} '{found.name}'" if found.name else found.control_type
+        answer = f"{'Opened' if double else 'Clicked'} {what} at ({loc[0]},{loc[1]})."
+        if outcome.state:
+            answer += f" It is now {outcome.state}."
+        return answer + (moved or self._not_in_front(loc))
+
+    def quiet_type(
+        self, loc: tuple[int, int], text: str, clear: bool = False, press_enter: bool = False
+    ) -> str:
+        """Type into the box at a point, without the user's mouse. Raises like quiet_click."""
+        text = background_type.clean_text(text)
+        found, outcome, moved = self._run_background(
+            None,
+            loc,
+            None,
+            None,
+            open_window=partial(
+                quiet.WriteFinder, text=text, clear=clear, press_enter=press_enter
+            ),
+            answer_seconds=background_type.typing_seconds(text) + 20,
+        )
+        box = f"The box is now {outcome.state or 'empty'}." if outcome.answered else "Check the box."
+        what = f"'{found.name}'" if found.name else f"the {found.control_type}"
+        return f"Typed into {what}. {box}{moved or self._not_in_front(loc)}"
+
+    def quiet_scroll(self, loc: tuple[int, int], across: bool, steps: int) -> str:
+        """Scroll what is at a point, without the user's mouse. Raises like quiet_click."""
+        _, outcome, _ = self._run_background(
+            None, loc, None, None, open_window=partial(quiet.ScrollFinder, across=across, steps=steps)
+        )
+        return f"Scrolled. It is {outcome.state or 'moving'}."
+
+    @staticmethod
+    def _not_in_front(loc: tuple[int, int]) -> str:
+        if background_press.window_at(*loc) == win32gui.GetForegroundWindow():
+            return ""
+        return (
+            " Its window is not in front: before a Shortcut, or Type without a position, "
+            "switch to it with App."
+        )
 
     def describe_target(
         self,

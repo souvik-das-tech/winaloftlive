@@ -6,6 +6,7 @@ mix up [x, y] and [y, x] lists. So the model gets plain ``x`` and ``y``, convert
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
@@ -15,7 +16,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+import win32api
+
 from winaloftlive.desktop import approval, pointer_overlay
+from winaloftlive.desktop.background_press import NotAsked, PressError
 from winaloftlive.desktop.control import current_stop
 from winaloftlive.live.gate import Gate, Question
 from winaloftlive.live.screen import Frame
@@ -55,7 +59,7 @@ SHAPES: dict[str, Shape] = {
     ),
     "Snapshot": Shape(),
     "Click": Shape(
-        "Click at x, y or on a label. clicks=2 opens files, folders and desktop icons; clicks=0 "
+        "Click at x, y or on a label. Leaves the owner's mouse alone where the app allows it. clicks=2 opens files, folders and desktop icons; clicks=0 "
         "only hovers.",
         points=_AT,
     ),
@@ -96,7 +100,7 @@ SHAPES: dict[str, Shape] = {
         hide=frozenset({"display"}),
         display=True,
     ),
-    "Scroll": Shape("Scroll at x, y. wheel_times=5 is about half a page.", points=_AT),
+    "Scroll": Shape("Scroll at x, y. Always give the position. wheel_times=5 is about half a page.", points=_AT),
     "Move": Shape(
         "Move the pointer to x, y. drag=true drags there, from from_x, from_y if given.",
         points={"loc": ("x", "y"), "from_loc": ("from_x", "from_y")},
@@ -331,7 +335,7 @@ class Actions:
         gated = approval.gated.set(not self._gate.off)
         try:
             with self._clear_way(points):
-                output = await self.toolbox.tools[name].call(args)
+                output = await self._act(name, args)
         finally:
             approval.gated.reset(gated)
             approval.approved_target.reset(approved)
@@ -340,6 +344,61 @@ class Actions:
         elif name not in _LOOKING_TOOLS:
             self._sent = None
         return output if isinstance(output, str) else repr(output)
+
+    async def _act(self, name: str, args: dict[str, Any]) -> Any:
+        """Run the tool, with the app's own pointer where that works, else with the mouse."""
+        work = self._without_mouse(name, args)
+        if work:
+            try:
+                return await asyncio.to_thread(work)
+            except NotAsked:
+                return await self.step("BackgroundClick", {"loc": args["loc"]})
+            except (PressError, ValueError) as error:
+                if getattr(error, "touched", False):
+                    raise
+                logger.info("%s needs the mouse: %.120s", name, error)
+        tool = self.toolbox.tools[name]
+        if name not in _POINTER_TOOLS - {"Move"} or args.get("clicks") == 0:
+            return await tool.call(args)
+        before = win32api.GetCursorPos()
+        try:
+            return await tool.call(args)
+        finally:
+            await self._return_mouse(before, args.get("loc"))
+
+    def _without_mouse(self, name: str, args: dict[str, Any]) -> Callable[[], str] | None:
+        """Return how to do this call without the mouse, if there may be a way."""
+        loc = args.get("loc")
+        if loc is None:
+            return None
+        point = int(loc[0]), int(loc[1])
+        if name == "Click" and args.get("button", "left") == "left":
+            clicks = args.get("clicks", 1)
+            if clicks in (1, 2):
+                return lambda: self.desktop.quiet_click(point, double=clicks == 2)
+        if name == "Type" and args.get("caret_position", "idle") != "start":
+            clear, enter = args.get("clear", False), args.get("press_enter", False)
+            if isinstance(clear, bool) and isinstance(enter, bool):
+                text = str(args.get("text") or "")
+                return lambda: self.desktop.quiet_type(point, text, clear, enter)
+        if name == "Scroll":
+            direction, times = args.get("direction", "down"), args.get("wheel_times", 1)
+            across = args.get("type", "vertical") == "horizontal"
+            ways = {"left": -1, "right": 1} if across else {"up": -1, "down": 1}
+            if direction in ways and isinstance(times, int) and times > 0:
+                return lambda: self.desktop.quiet_scroll(point, across, ways[direction] * times)
+        return None
+
+    @staticmethod
+    async def _return_mouse(before: tuple[int, int], loc: list[int] | None) -> None:
+        """Put the pointer back, unless the user has moved it meanwhile."""
+        await asyncio.sleep(0.05)  # The app reads the place of a wheel step a moment later.
+        try:
+            now = win32api.GetCursorPos()
+            if loc and max(abs(now[0] - loc[0]), abs(now[1] - loc[1])) <= 2:
+                win32api.SetCursorPos(before)
+        except Exception:
+            logger.debug("The pointer could not be put back", exc_info=True)
 
     async def _look(
         self, name: str, args: dict[str, Any], points: list[list[int]]

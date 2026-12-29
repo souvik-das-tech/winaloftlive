@@ -101,6 +101,17 @@ _LIST_ITEMS = {
 class PressError(RuntimeError):
     """The control was not pressed, or the app reported a failure."""
 
+    #: Whether the app was asked to do it, so that doing it another way could do it twice.
+    touched = False
+
+
+class NotStarted(PressError):
+    """Raised while pressing, before anything was changed."""
+
+
+class NotAsked(PressError):
+    """This would press something that the user has to allow first."""
+
 
 @dataclass(frozen=True)
 class Target:
@@ -174,6 +185,8 @@ class Finder:
     cannot = "No control there can be pressed in the background. Use Click for this one."
     cannot_named = "No control named '{name}' in that window can be pressed in the background."
     extra_properties: tuple[int, ...] = ()
+    #: Types that take a click themselves. Where one is on top, what is around it is not pressed.
+    own_clicks: frozenset[int] = frozenset()
 
     def __init__(self, window: int, deadline: float) -> None:
         from winaloftlive.uia.core import _AutomationClient
@@ -254,16 +267,20 @@ class Finder:
         """Find the control at a point, also when another window covers it."""
         best: tuple[tuple[bool, int], Any] | None = None
         other = ""
+        on_top = -1
 
         def visit(element: Any, depth: int) -> None:
-            nonlocal best, other
+            nonlocal best, other, on_top
             self._check_time()
             for child in self._children(element):
                 box = child.CachedBoundingRectangle
                 empty = box.right <= box.left or box.bottom <= box.top
                 if not empty and not (box.left <= x < box.right and box.top <= y < box.bottom):
                     continue
-                if not empty and not child.CachedIsOffscreen and self.action(child):
+                visible = not empty and not child.CachedIsOffscreen
+                if visible and child.CachedControlType in self.own_clicks:
+                    on_top = max(on_top, depth)
+                if visible and self.action(child):
                     if names_agree(name, child.CachedName or ""):
                         same = bool(name) and normalize_text(child.CachedName) == normalize_text(
                             name
@@ -277,6 +294,8 @@ class Finder:
                     visit(child, depth + 1)
 
         visit(self.root, 0)
+        if on_top > (best[0][1] if best else -1):
+            raise PressError(self.cannot)
         if best is not None:
             return best[1]
         element = self._outside_parent(x, y, name)
@@ -451,6 +470,7 @@ class _Press:
     found: Found | None = None
     state: str = ""
     error: str = ""
+    started: bool = True
 
     def cancel(self) -> bool:
         """Give up. Returns False when the app has the press already."""
@@ -470,6 +490,7 @@ class _Press:
         except BaseException as error:
             # Keep the words only. A traceback would keep COM pointers alive.
             self.error = _explain(error)
+            self.started = not isinstance(error, NotStarted)
         finally:
             self.located.set()
             self.done.set()
@@ -553,11 +574,13 @@ def press(
         if not job.done.wait(ANSWER_SECONDS):
             return Outcome(job.found, answered=False)
     if job.error:
-        if job.handed_over:
-            raise PressError(
+        if job.handed_over and job.started:
+            problem = PressError(
                 f"The app was asked to do it, but there was a problem: {job.error} "
                 "Check the screen before trying again."
             )
+            problem.touched = True
+            raise problem
         raise PressError(f"{job.error} Nothing was done.")
     return Outcome(job.found, state=job.state)
 

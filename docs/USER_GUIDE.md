@@ -16,9 +16,11 @@ Press `Ctrl+Alt+Space` in any app and speak. Press it again to stop everything. 
 - **Copy part of the screen:** "Copy a picture of this table." Paste it with `Ctrl+V`. Add "and save it" to also get a PNG in your Pictures folder.
 - **Numbers:** "Show numbers", then "Click 12".
 
-### Work in the background
+### Its own pointer
 
-Where the app allows it, WinAloftLive presses buttons and fills in boxes of a window behind yours, and a pointer shows where. Games, drawing areas and some apps with their own controls do not support this; there it uses the normal mouse. Keep a small part of a browser window visible, because browsers pause pages that are fully covered.
+WinAloftLive clicks, opens files, types and scrolls with a pointer of its own, so your mouse stays yours. This also works in a window behind the one you use.
+
+Some things need the real mouse: right clicks, dragging, games, drawing areas and apps with unusual controls. Then it takes the mouse for a moment and puts it back where it was. Key combinations such as `Ctrl+S` go to the window in front. Keep a small part of a browser window visible, because browsers pause pages that are fully covered.
 
 ### Workflows
 

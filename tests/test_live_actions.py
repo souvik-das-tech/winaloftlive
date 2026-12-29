@@ -7,6 +7,7 @@ import threading
 import numpy as np
 import pytest
 
+from winaloftlive.desktop.background_press import NotAsked, PressError
 from winaloftlive.live.actions import SHAPES, Actions, declarations
 from winaloftlive.live.gate import Question, question_for
 from winaloftlive.live.screen import Frame
@@ -23,6 +24,9 @@ class FakeDesktop:
 
     def get_coordinates_from_label(self, label):
         return (label, label + 1)
+
+    def quiet_click(self, loc, double=False):
+        raise PressError("Only the mouse can do that.")
 
     def click(self, loc, button, clicks):
         self.clicked.append((loc, button, clicks))
@@ -160,3 +164,65 @@ def test_copy_screen_needs_both_corners_or_the_whole_screen():
 
 def test_there_is_no_screen_recording():
     assert "RecordScreen" not in SHAPES
+
+
+def test_a_click_leaves_the_mouse_alone_where_it_can():
+    actions, desktop, _ = make()
+    quiet = []
+    desktop.quiet_click = lambda loc, double: quiet.append((loc, double)) or "Clicked."
+    assert run(actions, "Click", {"x": 500, "y": 500}) == "Clicked."
+    assert run(actions, "Click", {"label": 7, "clicks": 2}) == "Clicked."
+    assert quiet == [((1060, 590), False), ((7, 8), True)]
+    assert desktop.clicked == []
+    run(actions, "Click", {"x": 500, "y": 500, "button": "right"})
+    assert [button for _, button, _ in desktop.clicked] == ["right"]
+
+
+def test_the_mouse_does_not_repeat_what_the_app_was_asked_to_do():
+    actions, desktop, _ = make()
+
+    def broken(loc, double):
+        error = PressError("Check the screen.")
+        error.touched = True
+        raise error
+
+    desktop.quiet_click = broken
+    assert "Check the screen" in run(actions, "Click", {"x": 1, "y": 1})
+    assert desktop.clicked == []
+
+
+def test_something_risky_found_while_clicking_is_asked_about():
+    actions, desktop, asked = make(allow=False)
+
+    def risky(loc, double):
+        raise NotAsked("Send")
+
+    desktop.quiet_click = risky
+    desktop.describe_target = lambda background=False, **_: {
+        "name": "Send" if background else "",
+        "control_type": "button",
+        "title": "Mail",
+        "process": "mail.exe",
+    }
+    assert run(actions, "Click", {"x": 1, "y": 1}).startswith("Not done")
+    assert [question.target for question in asked] == ["Send"]
+    assert desktop.clicked == []
+
+
+def test_typing_and_scrolling_use_the_own_pointer_too():
+    actions, desktop, _ = make()
+    calls = []
+    desktop.quiet_type = lambda *args: calls.append(args) or "Typed."
+    desktop.quiet_scroll = lambda *args: calls.append(args) or "Scrolled."
+    run(actions, "Type", {"x": 0, "y": 0, "text": "hi", "press_enter": True})
+    run(actions, "Scroll", {"x": 0, "y": 0, "direction": "up", "wheel_times": 3})
+    assert calls == [((100, 50), "hi", False, True), ((100, 50), False, -3)]
+
+
+@pytest.mark.parametrize(("now", "moved"), [((300, 301), True), ((900, 20), False)])
+def test_the_mouse_goes_back_unless_the_user_moved_it(monkeypatch, now, moved):
+    placed = []
+    monkeypatch.setattr("winaloftlive.live.actions.win32api.GetCursorPos", lambda: now)
+    monkeypatch.setattr("winaloftlive.live.actions.win32api.SetCursorPos", placed.append)
+    asyncio.run(Actions._return_mouse((5, 6), [300, 300]))
+    assert placed == ([(5, 6)] if moved else [])
