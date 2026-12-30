@@ -30,6 +30,9 @@ from winaloftlive.uia.enums import ControlType, PatternId, PropertyId, TreeScope
 LOCATE_SECONDS = 8.0
 # How long an app gets to answer a press. One that opens a dialog may not answer.
 ANSWER_SECONDS = 1.0
+# The same where the answer holds nothing to report. A button that opens a dialog often answers
+# only once that dialog has closed.
+PATIENCE_SECONDS = 0.4
 _RECHECK_SECONDS = 3.0
 _MAX_ELEMENTS = 3000
 _MAX_DEPTH = 80
@@ -539,7 +542,7 @@ def press(
     target: Target,
     before: Callable[[Found], None] | None = None,
     open_window: Callable[[int, float], Finder] = Finder,
-    answer_seconds: float = ANSWER_SECONDS,
+    answer_seconds: float | None = None,
 ) -> Outcome:
     """Press a control in the background.
 
@@ -549,7 +552,8 @@ def press(
             Nothing is pressed if it raises.
         open_window: Makes the finder, which decides what counts as a control and
             what pressing it does.
-        answer_seconds: How long the app gets to answer.
+        answer_seconds: How long the app gets to answer. Without it, that depends on whether
+            the answer says anything, such as the new state of a checkbox.
 
     Raises:
         PressError: If nothing was pressed, or if the app reported a failure.
@@ -567,11 +571,16 @@ def press(
         job.cancel()
         raise
     job.go.set()
+    last = ANSWER_SECONDS
+    if answer_seconds is None:
+        if job.found.action in (_INVOKE, _DEFAULT):
+            last = min(PATIENCE_SECONDS, ANSWER_SECONDS)
+        answer_seconds = last
     if not job.done.wait(answer_seconds):
         # Either the app is busy with the press, or it does not answer the last check.
         if not job.handed_over and not job.done.wait(_RECHECK_SECONDS) and job.cancel():
             raise PressError("The app stopped answering. Nothing was done.")
-        if not job.done.wait(ANSWER_SECONDS):
+        if not job.done.wait(last):
             return Outcome(job.found, answered=False)
     if job.error:
         if job.handed_over and job.started:

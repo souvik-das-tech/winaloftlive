@@ -22,6 +22,9 @@ DOWN, UP = Command("scroll", "down", 5), Command("scroll", "up", 5)
         ("Open Chrome", Command("app", "Google Chrome")),
         ("vs code kholo", Command("app", "Visual Studio Code")),
         ("ক্যালকুলেটর খোলো", Command("app", "Calculator")),
+        ("Press Enter", Command("key", "enter")),
+        ("hit the space bar", Command("key", "space")),
+        ("এন্টার চাপো", Command("key", "enter")),
     ],
 )
 def test_simple_commands(text, command):
@@ -35,6 +38,10 @@ def test_simple_commands(text, command):
         "scroll",
         "scroll up and down",
         "scroll down to the comments",
+        "press enter twice",
+        "don't press enter",
+        "press delete",
+        "press save",
         "don't scroll down",
         "নিচে স্ক্রল করো না",
         "close the new tab",

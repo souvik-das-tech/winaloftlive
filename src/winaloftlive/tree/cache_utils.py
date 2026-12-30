@@ -22,6 +22,7 @@ from winaloftlive.uia import (
     from_com_error,
     is_timeout_exception,
 )
+from winaloftlive.uia.core import _AutomationClient
 from typing import Callable, Optional
 import logging
 
@@ -190,8 +191,68 @@ def leave_out_offscreen(cache_request: CacheRequest, out_of_time: Callable[[], b
     cache_request.leaves_out_offscreen = True
 
 
+#: How long one request for a whole page may take before it is read element by element.
+SUBTREE_TIMEOUT_MS = 1850
+
+
 class CachedControlHelper:
     """Helper class for working with cached controls."""
+
+    @staticmethod
+    def prefetch(node: Control, cache_request: CacheRequest, seconds_left: float) -> Control:
+        """
+        Read everything below a control in one call, for get_cached_children() with this request.
+
+        Chromium answers one such call in about half the time of a call for each element. Win32
+        and WinForms windows gain nothing from it, so only pages should be read like this.
+
+        Args:
+            node: The control at the top.
+            cache_request: The request that the walk will use for children.
+            seconds_left: What is left of the time for this capture.
+
+        Returns:
+            The control with everything below it, or the same control if that didn't work. The
+            walk then makes its usual calls.
+        """
+        client = _AutomationClient.instance().IUIAutomation
+        limit = SUBTREE_TIMEOUT_MS
+        if seconds_left != float("inf"):
+            limit = min(limit, int(seconds_left * 1000 / 2))
+        if limit <= 0:
+            return node
+        try:
+            before = client.TransactionTimeout
+            client.TransactionTimeout = min(before, limit) if before else limit
+        except (AttributeError, COMError):
+            return node  # Without a limit, one huge page could hold up everything.
+        try:
+            request = cache_request.Clone()
+            request.TreeScope = TreeScope.TreeScope_Subtree
+            element = node.Element.BuildUpdatedCache(request.check_request)
+            control = Control.CreateControlFromElement(element, useCache=True)
+            if control is None:
+                return node
+            control._is_cached = True
+            control._prefetched_for = cache_request
+            return control
+        except Exception as e:
+            logger.debug(f"Could not read the page in one call: {e}")
+            return node
+        finally:
+            client.TransactionTimeout = before
+
+    @staticmethod
+    def _prefetched_children(node: Control, cache_request: CacheRequest) -> list[Control]:
+        found = node.Element.GetCachedChildren()
+        children = []
+        for index in range(found.Length if found else 0):
+            child = Control.CreateControlFromElement(found.GetElement(index), useCache=True)
+            if child:
+                child._is_cached = True
+                child._prefetched_for = cache_request
+                children.append(child)
+        return children
 
     @staticmethod
     def build_cached_control(node: Control, cache_request: Optional[CacheRequest] = None) -> Control:
@@ -237,6 +298,9 @@ class CachedControlHelper:
         """
         if cache_request is None:
             cache_request = CacheRequestFactory.create_tree_traversal_cache()
+
+        if getattr(node, "_prefetched_for", None) is cache_request:
+            return CachedControlHelper._prefetched_children(node, cache_request)
 
         # Optimization: To avoid redundant COM property fetches for the parent node,
         # we only need the Children scope. If TreeScope_Element is omitted,

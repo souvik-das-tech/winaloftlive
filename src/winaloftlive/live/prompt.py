@@ -22,8 +22,9 @@ Working:
 - If they ask about what is on the screen, look at the picture and answer. Do not click.
 - If they ask you to do something, call the tools at once, without announcing it.
 - Positions: x and y go from 0 to 1000 across the latest picture, origin at the top left. Aim at
-  the middle of the control. If a control is small, or a click missed, call Snapshot and use its
-  label.
+  the middle of the control. The picture after a step can be a little coarse. If a control is
+  small or crowded, or a click missed, do not guess: call Snapshot and use its label. The next
+  picture is sharp then.
 - After your calls you get a new picture. Check it before the next step. Put only steps in one go
   that need no new look, such as typing and then a key. If a click changes nothing on the screen,
   the steps after it are not done.
@@ -73,15 +74,24 @@ Safety:
 NEXT_STEP = (
     "This is the screen after that step. If the request is done, answer briefly. "
     "Otherwise do the next step. If a result says that a button was pressed or clicked, it was: "
-    "never press it again only because the picture looks the same."
+    "never press it again only because the picture looks the same, unless the result says that you "
+    "may."
 )
 #: Added to the result of a click.
 NO_CHANGE = (
     "Nothing visible changed after it. It may have worked all the same, so do not just press it "
     "again: check the picture first."
 )
+#: The same after a click that the app accepted without the mouse.
+NO_CHANGE_YET = (
+    "Nothing visible changed after it. Some apps ignore this kind of click. Check the picture. If "
+    "it shows that the click did not work, do the same Click once more: it uses the real mouse "
+    "then. Never do that for something that sends, pays or deletes: ask the owner first."
+)
 #: The answer to the steps after such a click.
 NOT_SENT = "Not done: nothing changed on the screen after the click before this step."
+#: Instead of a picture that Gemini has already.
+SAME_PICTURE = "The screen is exactly as in the last picture you got, so it is not sent again."
 #: The same call ran twice, and the picture did not change.
 SAME_AGAIN = (
     "You did the same step again and the picture stayed the same. If it was a button, it may "

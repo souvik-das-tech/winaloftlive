@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 import numpy as np
 import win32api
@@ -25,6 +27,9 @@ JPEG_QUALITY = 78
 _CHANGE = 3.0
 #: Width of the copy that shows whether the place of a click has changed.
 _GRAY_WIDTH = 960
+#: How long a grab looks for a newer frame. Every grab here comes some time after the input that
+#: changed the screen, so a frame with the change is there already.
+_FRAME_WAIT = 0.04
 #: What the user does not want to show.
 _HIDDEN = (58, 58, 58)
 
@@ -41,6 +46,7 @@ def draw_pointer(image: Image.Image, x: int, y: int) -> None:
 class Frame:
     """One picture of one display."""
 
+    #: The encoded picture. Empty if ``image`` is there to be encoded when it is sent.
     jpeg: bytes
     rect: tuple[int, int, int, int]
     tiles: np.ndarray = field(repr=False, compare=False)
@@ -48,6 +54,38 @@ class Frame:
     gray: np.ndarray | None = field(default=None, repr=False, compare=False)
     #: The windows on the screen at that moment, front to back.
     windows: Windows = field(default=(), repr=False, compare=False)
+    #: The picture itself. Two frames share it when not a single pixel changed.
+    image: Image.Image | None = field(default=None, repr=False, compare=False)
+
+    @cached_property
+    def data(self) -> str:
+        """The JPEG in base64. Most frames are only compared, so it is made on first use."""
+        jpeg = self.jpeg
+        if self.image is not None:
+            image = self.image.copy()
+            image.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            image.save(buffer, "JPEG", quality=JPEG_QUALITY)
+            jpeg = buffer.getvalue()
+        return base64.b64encode(jpeg).decode("ascii")
+
+    def is_same_picture(self, other: Frame | None) -> bool:
+        """Return whether both show exactly the same pixels, unlike ``looks_like``."""
+        return (
+            other is not None
+            and self.image is not None
+            and self.image is other.image
+            and self.rect == other.rect
+        )
+
+    def at(self, windows: Windows) -> Frame:
+        """Return this picture with the windows of another moment."""
+        if windows == self.windows:
+            return self
+        frame = replace(self, windows=windows)
+        if "data" in self.__dict__:
+            frame.__dict__["data"] = self.data
+        return frame
 
     def to_pixels(self, x: float, y: float) -> list[int]:
         """Turn a position on the 0-1000 grid into screen pixels.
@@ -108,6 +146,8 @@ class Camera:
     ) -> None:
         self._work_window = work_window
         self._one_window = one_window
+        #: The pixels, the pointer and the frame of the last grab.
+        self._last: tuple[np.ndarray, tuple[int, int], Frame] | None = None
 
     def display(self) -> tuple[int, int, int, int]:
         """Return the bounds of the display with the active window."""
@@ -125,7 +165,7 @@ class Camera:
         rect = self.display()
         only, front = self._one_window(), self._work_window()
         windows = windows_now()
-        image, _ = screenshot.capture(Rect(*rect))
+        image, _ = screenshot.capture(Rect(*rect), wait=_FRAME_WAIT)
         image = image.convert("RGB")
         if only:
             # A window can come up while the picture is taken, so look again afterwards.
@@ -133,15 +173,20 @@ class Camera:
             pixels = np.array(image)
             pixels[~shown[: pixels.shape[0], : pixels.shape[1]]] = _HIDDEN
             image = Image.fromarray(pixels)
-        gray = _gray(image)
         x, y = win32api.GetCursorPos()
+        pixels, last = np.asarray(image), self._last
+        if (
+            last and last[1] == (x, y) and last[2].rect == rect
+            and np.array_equal(last[0], pixels)
+        ):  # fmt: skip
+            return last[2].at(windows)
+        gray = _gray(image)
+        image = image.copy()  # ``pixels`` must stay as it was captured.
         if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
             draw_pointer(image, x - rect[0], y - rect[1])
-        tiles = _tiles(image)
-        image.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
-        buffer = io.BytesIO()
-        image.save(buffer, "JPEG", quality=JPEG_QUALITY)
-        return Frame(buffer.getvalue(), rect, tiles, gray, windows)
+        frame = Frame(b"", rect, _tiles(image), gray, windows, image)
+        self._last = pixels, (x, y), frame
+        return frame
 
     def after_click(self, before: Frame, longest: float = 1.2, pause: float = 0.1) -> Frame:
         """Wait until the screen differs from ``before`` and is still again.
@@ -154,15 +199,28 @@ class Camera:
             time.sleep(pause)
             frame = self.grab()
             if not frame.looks_like(before):
-                return self.settled()
+                return self.settled(first=frame)
             if time.monotonic() >= deadline:
                 return frame
 
-    def settled(self, longest: float = 1.6, pause: float = 0.18) -> Frame:
-        """Wait until the screen stops moving, then return the picture."""
+    def settled(
+        self, longest: float = 1.6, pause: float = 0.18, first: Frame | None = None
+    ) -> Frame:
+        """Wait until the screen stops moving, then return the picture.
+
+        Args:
+            longest: Give up after this many seconds.
+            pause: Seconds between two pictures.
+            first: A picture taken just now, to compare with.
+        """
         deadline = time.monotonic() + longest
-        time.sleep(pause)
-        frame = self.grab()
+        if first is None:
+            time.sleep(pause)
+            frame = self.grab()
+        else:
+            # It can show only the pressed button, so give what follows a little longer.
+            time.sleep(pause / 2)
+            frame = first
         while time.monotonic() < deadline:
             time.sleep(pause)
             latest = self.grab()

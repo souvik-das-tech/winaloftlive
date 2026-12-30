@@ -350,3 +350,47 @@ def test_quick_commands(monkeypatch):
     monkeypatch.setattr(base + "pointer_overlay.root_window_at", lambda *_: 8)
     assert quick(actions, "scroll down") is None
     assert len(done) == 3
+
+
+def test_the_mouse_clicks_where_a_quiet_click_did_nothing(monkeypatch):
+    window = [5]
+    monkeypatch.setattr(
+        "winaloftlive.live.actions.pointer_overlay.root_window_at", lambda x, y: window[0]
+    )
+    actions, desktop, _ = make()
+    quiet = []
+    desktop.describe_target = lambda **_: {
+        "name": "Next", "control_type": "button", "title": "", "process": "",
+    }  # fmt: skip
+    desktop.quiet_click = lambda loc, double: quiet.append(loc) or "Clicked."
+    here, elsewhere = {"x": 500, "y": 500}, {"x": 100, "y": 100}
+    assert not actions.had_no_effect()
+    run(actions, "Click", here)
+    run(actions, "Click", here)  # It worked, so the mouse stays free.
+    assert len(quiet) == 2 and desktop.clicked == []
+    assert actions.had_no_effect()
+    run(actions, "Click", elsewhere)
+    assert len(quiet) == 3 and desktop.clicked == []
+    run(actions, "Click", here)
+    assert len(quiet) == 3 and len(desktop.clicked) == 1
+    assert not actions.had_no_effect()  # That was the mouse.
+    window[0] = 6
+    run(actions, "Click", here)
+    assert len(quiet) == 4
+
+
+def test_the_mouse_does_not_press_what_nobody_was_asked_about(monkeypatch):
+    monkeypatch.setattr("winaloftlive.live.actions.pointer_overlay.root_window_at", lambda x, y: 5)
+    actions, desktop, asked = make(allow=False)
+    names = {"background": "Next"}
+    desktop.quiet_click = lambda loc, double: "Clicked."
+    desktop.describe_target = lambda background=False, **_: {
+        "name": names["background"] if background else "",
+        "control_type": "button", "title": "Mail", "process": "mail.exe",
+    }  # fmt: skip
+    run(actions, "Click", {"x": 1, "y": 1})
+    assert actions.had_no_effect()
+    names["background"] = "Send"
+    assert run(actions, "Click", {"x": 1, "y": 1}).startswith("Not done")
+    assert [question.target for question in asked] == ["Send"]
+    assert desktop.clicked == []

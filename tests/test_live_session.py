@@ -3,6 +3,7 @@
 import asyncio
 
 import numpy as np
+from PIL import Image
 
 from winaloftlive.live.screen import Frame
 from winaloftlive.live.session import LiveSession
@@ -31,6 +32,10 @@ class FakeActions:
         self.hold = None
         self.quick_reply = "Scrolled down."
         self.commands = []
+        self.quiet = False
+
+    def had_no_effect(self):
+        return self.quiet
 
     async def run(self, name, args, frame, stop):
         self.calls.append((name, args))
@@ -350,3 +355,121 @@ def test_the_pause_that_ends_a_request_stays_in_a_sensible_range():
                               listener=None, silence_ms=wanted)
         config = session._setup()["setup"]["realtimeInputConfig"]
         assert config == {"automaticActivityDetection": {"silenceDurationMs": used}}
+
+
+def level(message):
+    picture = message["clientContent"]["turns"][0]["parts"][0]
+    return picture.get("mediaResolution", {}).get("level")
+
+
+def pictures(session):
+    return [message for message in session.sent if "clientContent" in message]
+
+
+async def test_steps_of_one_message_that_arrive_late_still_run():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    await session.ask("fill it in")
+    await session.get(toolCall=call(1, "Type", text="a"))
+    await session.get(toolCall=call(2, "Shortcut", shortcut="tab"))
+    actions.hold.set()
+    await session.get()
+    assert [name for name, _ in actions.calls] == ["Type", "Shortcut"]
+    assert session.outputs() == ["Done.", "Done."]
+
+
+async def test_a_step_of_a_later_message_does_not_join():
+    actions = FakeActions()
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    await session.ask("go")
+    await session.get(toolCall=call(1, "Type", text="a"))
+    await session.get(serverContent={"turnComplete": True})
+    await session.get(toolCall=call(2, "Type", text="b"))
+    assert session.outputs()[0].startswith("Not done")
+
+
+async def test_a_step_that_joined_does_not_run_after_a_failure():
+    actions = FakeActions("Error: gone")
+    actions.hold = asyncio.Event()
+    session = Offline(actions)
+    await session.ask("go")
+    await session.get(toolCall=call(1))
+    await session.get(toolCall=call(2, "Type", text="b"))
+    actions.hold.set()
+    await session.get()
+    assert len(actions.calls) == 1
+    assert session.outputs() == ["Error: gone", "Not done: an earlier step failed."]
+
+
+async def test_pictures_are_sharp_only_where_it_matters():
+    for output, expected in (("Done.", "MEDIUM"), ("Error: gone", "HIGH")):
+        session = Offline(FakeActions(output))
+        await session.ask("go")
+        await session.get(toolCall=call(1, "Type", text="a"))
+        levels = [level(message) for message in pictures(session)]
+        assert levels == ["MEDIA_RESOLUTION_HIGH", f"MEDIA_RESOLUTION_{expected}"]
+
+
+async def test_exactly_the_same_picture_is_not_sent_again():
+    session = Offline(FakeActions())
+    tiles = np.zeros((54, 96), dtype=np.float32)
+    frame = Frame(b"", (0, 0, 10, 10), tiles, image=Image.new("RGB", (10, 10)))
+    session._camera.grab = session._camera.settled = lambda: frame
+    await session.ask("go")
+    await session.get(toolCall=call(1, "Type", text="a"))
+    (part,) = pictures(session)[-1]["clientContent"]["turns"][0]["parts"]
+    assert part["text"].startswith("The screen is exactly as in the last picture")
+
+
+async def spoken(text, *args, **kwargs):
+    session = Offline(FakeActions())
+    session.listening = True
+    await session.get(serverContent={"inputTranscription": {"text": text}})
+    session._turn.heard_at -= 1
+    await session.get(toolCall=call(1, *args, **kwargs))
+    return session
+
+
+async def test_a_simple_spoken_command_is_done_after_its_step():
+    session = await spoken("Scroll down.", "Scroll", x=1, y=1, direction="down")
+    assert session.bar.replies() == ["Scrolled down."]
+    assert pictures(session) == []
+    # The end of that message is still to come. It must not close the next request.
+    await session.get(serverContent={"inputTranscription": {"text": "what is this"}})
+    await session.get(serverContent={"turnComplete": True})
+    assert session._turn is not None and session._turn.lost == 0
+
+
+async def test_a_longer_spoken_request_goes_on_after_its_first_step():
+    session = await spoken("scroll down to the comments", "Scroll", x=1, y=1)
+    assert session._turn is not None
+    assert len(pictures(session)) == 1
+
+
+async def test_the_live_picture_gets_sharp_when_somebody_speaks():
+    session = Offline(FakeActions())
+    tiles = np.zeros((54, 96), dtype=np.float32)
+    session._camera.grab = lambda: Frame(b"jpeg", (0, 0, 10, 10), tiles)
+    session._ws = object()
+    session.listening = True
+    session._stream()
+    await asyncio.sleep(0.05)
+    session._sound_began()
+    await asyncio.sleep(0.1)
+    session._streamer.cancel()
+    levels = [message["realtimeInput"]["mediaResolution"]["level"] for message in session.sent]
+    assert levels == ["MEDIA_RESOLUTION_MEDIUM", "MEDIA_RESOLUTION_HIGH"]
+
+
+async def test_a_click_that_the_app_ignored_may_be_done_again():
+    for quiet in (True, False):
+        actions = FakeActions("Clicked.")
+        actions.quiet = quiet
+        session = Offline(actions)
+        session._camera.frozen = True
+        await session.ask("go")
+        await session.get(toolCall=call(1, x=1, y=1))
+        assert ("real mouse" in session.outputs()[0]) is quiet
+        assert level(pictures(session)[-1]) == "MEDIA_RESOLUTION_HIGH"

@@ -372,14 +372,18 @@ class _DxcamBackend(_ScreenshotBackend):
             self.release_expired()
             self._schedule_expiry()
 
-    def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
+    def capture(
+        self, capture_rect: uia.Rect | None, wait: float | None = None
+    ) -> Image.Image:
         with self._lock:
             try:
-                return self._capture_locked(capture_rect)
+                return self._capture_locked(capture_rect, wait)
             finally:
                 self._schedule_expiry()
 
-    def _capture_locked(self, capture_rect: uia.Rect | None) -> Image.Image:
+    def _capture_locked(
+        self, capture_rect: uia.Rect | None, wait: float | None = None
+    ) -> Image.Image:
         self._release_on_layout_change(self._iter_outputs())
         resolved = self._resolve_region(capture_rect)
         if resolved is None:
@@ -397,7 +401,7 @@ class _DxcamBackend(_ScreenshotBackend):
         # Flush composition and wait briefly for a new frame instead.
         _dwm_flush()
         full = None
-        deadline = time.monotonic() + _NEW_FRAME_WAIT_SECONDS
+        deadline = time.monotonic() + (_NEW_FRAME_WAIT_SECONDS if wait is None else wait)
         while True:
             full = camera.grab(copy=True, new_frame_only=True)
             if full is not None or time.monotonic() >= deadline:
@@ -554,8 +558,16 @@ def _is_usable_capture(image: Image.Image | None) -> bool:
 def capture(
     capture_rect: uia.Rect | None,
     backend: str | None = None,
+    wait: float | None = None,
 ) -> tuple[Image.Image, str]:
-    """Capture a screenshot and return ``(image, backend_name_used)``."""
+    """Capture a screenshot and return ``(image, backend_name_used)``.
+
+    Args:
+        capture_rect: The part of the screen, or None for all of it.
+        backend: The backend to use instead of the configured one.
+        wait: How long to look for a frame newer than the last one. On a still screen, all of
+            it passes. Pass less only if whatever changed did so a moment ago.
+    """
     selected = backend or get_screenshot_backend()
 
     # Build the candidate chain: all registered backends sorted by priority, or a single one.
@@ -575,7 +587,10 @@ def capture(
         if not inst.is_available(capture_rect):
             continue
         try:
-            image = inst.capture(capture_rect)
+            if wait is not None and isinstance(inst, _DxcamBackend):
+                image = inst.capture(capture_rect, wait)
+            else:
+                image = inst.capture(capture_rect)
         except (OSError, RuntimeError, ValueError, IndexError, ImportError, COMError):
             logger.warning(
                 "Screenshot backend '%s' failed; trying next backend",

@@ -1077,6 +1077,7 @@ class Tree:
                         page_cache_req = CacheRequestFactory.create_page_traversal_cache()
                         if getattr(children_cache_req, "leaves_out_offscreen", False) is True:
                             leave_out_offscreen(page_cache_req, self.element_budget.out_of_time)
+                        child = CachedControlHelper.prefetch(child, page_cache_req, self.element_budget.seconds_left)
                         self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=page_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids, is_chromium=is_chromium, page_text=app_text)
                         for line in app_text.lines():
                             self._append_word_nodes([(line.text, line.rect)], window_bounding_box, window_name, interactive_nodes, line.parent, index=line.index)
@@ -1180,6 +1181,9 @@ class Tree:
             is_chromium = is_chromium_window(node)
             if is_chromium:
                 leave_out_offscreen(children_cache_req, self.element_budget.out_of_time)
+                if is_browser:
+                    # The page of an Electron app is read with a request of its own, further down.
+                    node = CachedControlHelper.prefetch(node, children_cache_req, self.element_budget.seconds_left)
             self.tree_traversal(node, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=False, is_dialog=False, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=traversal_parent, is_chromium=is_chromium)
 
             # IA2 fallback: Firefox doesn't expose RootWebArea via UIA, so the traversal

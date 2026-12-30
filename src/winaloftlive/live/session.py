@@ -22,7 +22,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketExce
 
 from winaloftlive.live.actions import Actions, describe
 from winaloftlive.live.prompt import (
-    ASK_AGAIN, NEXT_STEP, NO_CHANGE, NOT_SENT, SAME_AGAIN, instructions,
+    ASK_AGAIN, NEXT_STEP, NO_CHANGE, NO_CHANGE_YET, NOT_SENT, SAME_AGAIN, SAME_PICTURE,
+    instructions,
 )  # fmt: skip
 from winaloftlive.live import check, local
 from winaloftlive.live.screen import Camera, Frame
@@ -38,6 +39,15 @@ FRAME_SECONDS = 1.0
 ANSWER_SECONDS = 40.0
 #: Steps in one request before the user has to look and say "go on".
 MAX_ROUNDS = 40
+#: Steps that Gemini may add while the first ones of the same message still run.
+MAX_CALLS = 8
+#: The transcript of a spoken request counts as complete after this long without more of it.
+HEARD_SECONDS = 0.5
+#: A picture in a message costs 560 tokens in medium and 1120 in high. A video picture costs 70
+#: in low and medium, too few to hit a small button, and 280 in high.
+MEDIUM, HIGH = "MEDIA_RESOLUTION_MEDIUM", "MEDIA_RESOLUTION_HIGH"
+#: After these, Gemini often aims at something small next.
+_CLOSE_LOOKS = frozenset({"Snapshot", "ShowNumbers", "Click", "BackgroundClick"})
 #: Listening ends by itself after this long without a word.
 QUIET_SECONDS = 180.0
 #: Silence after which Gemini takes a spoken request as complete.
@@ -94,6 +104,8 @@ class Turn:
     asked: str = ""
     heard: str = ""
     reply: str = ""
+    #: When the last words arrived.
+    heard_at: float = 0.0
     rounds: int = 0
     lost: int = 0
     idle_repeats: int = 0
@@ -111,6 +123,8 @@ class Turn:
     cut: bool = False
     pending: set[str] = field(default_factory=set)
     calls: list[dict[str, Any]] = field(default_factory=list)
+    #: The steps run, and more of the same message can still join them.
+    open: bool = False
     last_calls: list[Any] = field(default_factory=list)
     stop: threading.Event = field(default_factory=threading.Event)
     task: asyncio.Task[None] | None = None
@@ -161,6 +175,14 @@ class LiveSession:
         self._renew = False
         self._turn: Turn | None = None
         self._frame: Frame | None = None
+        #: The last thing Gemini saw, if that was a picture in a message, and its resolution.
+        self._shown: tuple[Frame, str] | None = None
+        #: Off after Gemini has refused a connection that used it. Every picture is sharp then.
+        self._adaptive = True
+        #: A request ended here before Gemini closed its message. That end must not close the next.
+        self._owed_end = False
+        #: Somebody speaks, so the live picture is needed now, and sharp.
+        self._look_now = asyncio.Event()
         self._seen: set[str] = set()
         self._recent: deque[tuple[str, str]] = deque(maxlen=6)
         self._last_activity = time.monotonic()
@@ -191,8 +213,8 @@ class LiveSession:
                 "model": f"models/{self._model}",
                 "generationConfig": {
                     "responseModalities": ["AUDIO"],
-                    # Otherwise a picture is too blurry to hit a small button.
-                    "mediaResolution": "MEDIA_RESOLUTION_HIGH",
+                    # For pictures that do not say it themselves.
+                    "mediaResolution": HIGH,
                 },
                 "systemInstruction": {
                     "parts": [
@@ -260,6 +282,8 @@ class LiveSession:
     async def _close(self) -> None:
         ws, self._ws = self._ws, None
         self._ready.clear()
+        self._shown = None
+        self._owed_end = False
         if self._streamer:
             self._streamer.cancel()
             self._streamer = None
@@ -291,6 +315,12 @@ class LiveSession:
         except ConnectionClosed as error:
             words = _closing_words(error, self._model)
             logger.info("Closed: %s", error.rcvd)
+            if (
+                ws is self._ws and self._ready.is_set() and self._adaptive
+                and error.rcvd and error.rcvd.code == 1007
+            ):  # fmt: skip
+                logger.warning("Every picture is sent in high resolution from now on")
+                self._adaptive = False
         if not closed.done():
             closed.set_result(words)
         if ws is not self._ws:
@@ -433,8 +463,10 @@ class LiveSession:
 
     async def _stream_screen(self) -> None:
         sent: Frame | None = None
+        sent_in = ""
         while self.listening and self._ws:
             started = time.monotonic()
+            self._look_now.clear()
             try:
                 frame = await asyncio.to_thread(self._camera.grab)
             except Exception:
@@ -443,13 +475,25 @@ class LiveSession:
             else:
                 # While a step runs, its own picture follows, in order with the result.
                 busy = self._turn and self._turn.pending
-                if not busy and not frame.looks_like(sent):
-                    data = base64.b64encode(frame.jpeg).decode("ascii")
-                    await self._send(
-                        {"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": data}}}
-                    )
-                    sent = self._frame = frame
-            await asyncio.sleep(max(0.1, FRAME_SECONDS - (time.monotonic() - started)))
+                # What Gemini aims from has to be sharp. Until somebody speaks, it only watches.
+                wanted = HIGH if self._turn or self._new_speech or not self._adaptive else MEDIUM
+                if not busy and (
+                    not frame.looks_like(sent) or (wanted == HIGH and sent_in != HIGH)
+                ):
+                    data = await asyncio.to_thread(lambda frame=frame: frame.data)
+                    # A step can have begun meanwhile.
+                    if not (self._turn and self._turn.pending):
+                        message = {"video": {"mimeType": "image/jpeg", "data": data}}
+                        if self._adaptive:
+                            message["mediaResolution"] = {"level": wanted}
+                        await self._send({"realtimeInput": message})
+                        sent, sent_in = frame, wanted
+                        self._frame, self._shown = frame, None
+            pause = max(0.1, FRAME_SECONDS - (time.monotonic() - started))
+            try:
+                await asyncio.wait_for(self._look_now.wait(), pause)
+            except TimeoutError:
+                pass
 
     # Turns ------------------------------------------------------------------------------
 
@@ -457,7 +501,8 @@ class LiveSession:
         self._ui.on_state(state)
 
     def _begin(self, asked: str = "") -> Turn:
-        self._turn = turn = Turn(asked=asked)
+        self._turn = turn = Turn(asked=asked, cut=self._owed_end)
+        self._owed_end = False
         self._last_activity = time.monotonic()
         self._show("thinking")
         self._expect_answer()
@@ -497,10 +542,30 @@ class LiveSession:
 
         self._deadline = asyncio.get_running_loop().call_later(ANSWER_SECONDS, expire)
 
-    async def _send_turn(self, text: str, frame: Frame) -> None:
-        self._frame = frame
-        data = base64.b64encode(frame.jpeg).decode("ascii")
-        parts = [{"inlineData": {"mimeType": "image/jpeg", "data": data}}, {"text": text}]
+    async def _send_turn(
+        self, text: str, frame: Frame, level: str = HIGH, repeat: bool = True
+    ) -> None:
+        """Send words together with a picture.
+
+        Args:
+            text: The words.
+            frame: The picture.
+            level: How closely Gemini looks at it.
+            repeat: Whether to send a picture again that is exactly the last one.
+        """
+        turn, shown = self._turn, self._shown
+        if not repeat and shown and frame.is_same_picture(shown[0]) and level in (shown[1], MEDIUM):
+            self._frame = frame
+            parts: list[dict[str, Any]] = [{"text": f"{SAME_PICTURE} {text}"}]
+        else:
+            data = await asyncio.to_thread(lambda: frame.data)
+            if self._turn is not turn:
+                return
+            self._frame, self._shown = frame, (frame, level)
+            picture: dict[str, Any] = {"inlineData": {"mimeType": "image/jpeg", "data": data}}
+            if self._adaptive:
+                picture["mediaResolution"] = {"level": level}
+            parts = [picture, {"text": text}]
         await self._send(
             {
                 "clientContent": {
@@ -518,6 +583,7 @@ class LiveSession:
     def _sound_began(self) -> None:
         """Speech or noise. Be quiet, but keep working until there are words."""
         self._new_speech = True
+        self._look_now.set()
         self._last_activity = time.monotonic()
         self._ui.on_hush()
         turn = self._turn
@@ -581,10 +647,13 @@ class LiveSession:
         turn = self._turn
         # Without a request, nothing that arrives may touch the computer.
         if turn is None:
+            if content.get("turnComplete"):
+                self._owed_end = False
             await self._renew_if_idle()
             return
         if heard and self.listening:
             turn.heard += heard
+            turn.heard_at = time.monotonic()
             self._last_activity = time.monotonic()
             self._ui.on_heard(turn.heard.strip())
 
@@ -666,17 +735,56 @@ class LiveSession:
             return
         self._seen.update(call["id"] for call in fresh)
         if turn.pending or turn.echo:
-            # Decided on an old picture. The result of the running step brings a new one.
-            await self._send_results(
-                [(call, "Not done: another step is still running. Wait for its picture.")
-                 for call in fresh]
-            )
+            refused = []
+            for call in fresh:
+                if self._may_join(turn, call):
+                    turn.calls.append(call)
+                    turn.pending.add(call["id"])
+                else:
+                    refused.append(call)
+            if refused:
+                # Decided on an old picture. The result of the running step brings a new one.
+                await self._send_results(
+                    [(call, "Not done: another step is still running. Wait for its picture.")
+                     for call in refused]
+                )
             return
         turn.pending = {call["id"] for call in fresh}
         turn.calls = fresh
+        turn.open = True
         turn.tool_turn = True
         self._cancel_deadline()
         turn.task = asyncio.create_task(self._work(turn, fresh))
+
+    @staticmethod
+    def _may_join(turn: Turn, call: dict[str, Any]) -> bool:
+        """Return whether a call can run after those that run now.
+
+        Gemini can send the steps of one message one by one. They then count like steps that
+        came together: each still has to find its place unchanged, and the first one that fails
+        or changes nothing ends them all. The same step again is a retry, not a second step.
+        """
+        step = call.get("name"), call.get("args")
+        return (
+            turn.open
+            and turn.tool_turn
+            and not turn.echo
+            and len(turn.calls) < MAX_CALLS
+            and all((other.get("name"), other.get("args")) != step for other in turn.calls)
+        )
+
+    @staticmethod
+    def _completed(turn: Turn) -> local.Command | None:
+        """Return the simple command that the only step of this request has carried out."""
+        if turn.rounds or len(turn.calls) != 1 or turn.muted or turn.echo:
+            return None
+        if turn.heard and time.monotonic() - turn.heard_at < HEARD_SECONDS:
+            return None  # "Scroll down" may go on with "to the comments".
+        command = local.parse(turn.heard or turn.asked)
+        call = turn.calls[0]
+        if command and command.is_done_by(str(call.get("name")), call.get("args") or {}):
+            return command
+        return None
 
     async def _send_results(self, results: list[tuple[dict[str, Any], str]]) -> None:
         await self._send(
@@ -702,19 +810,22 @@ class LiveSession:
             before = await asyncio.to_thread(self._camera.grab)
             view = self._frame or before
             latest = before
-            results = []
-            for number, call in enumerate(calls):
+            results: list[tuple[dict[str, Any], str]] = []
+            refused = ""
+            # More calls can join while these run.
+            while len(results) < len(calls):
+                call = calls[len(results)]
                 name, args = str(call.get("name")), dict(call.get("args") or {})
                 self._show("working")
                 self._ui.on_step(describe(name, args))
                 output = await self._actions.run(name, args, view, turn.stop)
                 if self._turn is not turn:
                     return
-                rest = calls[number + 1:]
+                rest = calls[len(results) + 1:]
                 if output.startswith(("Error", "Not done")):
                     # Later calls counted on this one.
                     results.append((call, output))
-                    results += [(later, "Not done: an earlier step failed.") for later in rest]
+                    refused = "Not done: an earlier step failed."
                     after = await asyncio.to_thread(self._camera.settled)
                     break
                 click = _is_visible_click(name, args)
@@ -728,12 +839,23 @@ class LiveSession:
                 if self._turn is not turn:
                     return
                 if click and after.looks_like(latest) and not check.confirmed(output):
-                    results.append((call, f"{output} {NO_CHANGE}"))
-                    results += [(later, NOT_SENT) for later in rest]
+                    again = name == "Click" and self._actions.had_no_effect()
+                    results.append((call, f"{output} {NO_CHANGE_YET if again else NO_CHANGE}"))
+                    refused = NOT_SENT
                     break
                 results.append((call, output))
                 latest = after
             if self._turn is not turn:
+                return
+            turn.open = False
+            results += [(later, refused) for later in calls[len(results):]]
+            if not refused and (command := self._completed(turn)):
+                await self._send_results(results)
+                if self._turn is turn:
+                    turn.pending = set()
+                    self._owed_end = turn.tool_turn
+                    self._finish(turn, command.reply())
+                    await self._renew_if_idle()
                 return
             turn.rounds += 1
             same = [(call.get("name"), call.get("args")) for call in calls]
@@ -762,7 +884,8 @@ class LiveSession:
             turn.muted = turn.echo
             self._show("thinking")
             self._expect_answer()
-            await self._send_turn(text, after)
+            close = refused or turn.idle_repeats or any(name in _CLOSE_LOOKS for name, _ in same)
+            await self._send_turn(text, after, HIGH if close else MEDIUM, repeat=False)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -20,11 +20,11 @@ Press `Ctrl+Alt+Space` in any app and speak. Press it again to stop everything. 
 
 WinAloftLive clicks, opens files, types and scrolls with a pointer of its own, so your mouse stays yours. This also works in a window behind the one you use.
 
-Some things need the real mouse: right clicks, dragging, games, drawing areas and apps with unusual controls. Then it takes the mouse for a moment and puts it back where it was. Key combinations such as `Ctrl+S` go to the window in front. Keep a small part of a browser window visible, because browsers pause pages that are fully covered.
+Some things need the real mouse: right clicks, dragging, games, drawing areas and apps with unusual controls. Then it takes the mouse for a moment and puts it back where it was. The same happens when an app accepts a click but nothing changes: the next try there uses the real mouse. Key combinations such as `Ctrl+S` go to the window in front. Keep a small part of a browser window visible, because browsers pause pages that are fully covered.
 
 ### Simple commands without Gemini
 
-Type "scroll down", "new tab" or "open Chrome" and WinAloftLive does it by itself, also without internet. This works for common apps, in English, Bengali and Hindi, and only if you type nothing else: "open Chrome and go to Gmail" goes to Gemini. Spoken requests always go to Gemini.
+Type "scroll down", "new tab", "press Enter" or "open Chrome" and WinAloftLive does it by itself, also without internet. This works for common apps, in English, Bengali and Hindi, and only if you type nothing else: "open Chrome and go to Gmail" goes to Gemini. Spoken requests always go to Gemini, but a plain "scroll down", "new tab" or "press Enter" is finished as soon as Gemini has done it, without a spoken reply.
 
 ### Workflows
 

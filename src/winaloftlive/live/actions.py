@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
@@ -239,6 +240,8 @@ _LOOKING_TOOLS = frozenset(
 _AIMED_TOOLS = _BACKGROUND_TOOLS | {"Click", "Type", "Scroll", "Move"}
 #: A second try this close to the first one, in pixels, is the same place.
 _SAME_PLACE = 40
+#: A press that changed nothing is remembered this long, also after the owner says "go on".
+_MOUSE_SECONDS = 120.0
 _NOT_LAUNCHED = ("not found in start menu", "failed to launch", "invalid app identifier")
 _TABBED = frozenset({"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "explorer"})
 
@@ -289,6 +292,10 @@ class Actions:
         self._refused: tuple[object, Any] | None = None
         #: Request and place of the last click.
         self._clicked: tuple[object, Any] | None = None
+        #: Window and place of the last click that was done without the mouse.
+        self._pressed: tuple[int, Any] | None = None
+        #: Window, place and time of a press that the app accepted but that changed nothing.
+        self._no_effect: tuple[int, Any, float] | None = None
         #: Nothing was done since the last Snapshot, so its labels are where they were.
         self._fresh_labels = False
         #: What was sent last, and for which request, until something else happens.
@@ -347,6 +354,32 @@ class Actions:
         logger.info("%s ran", name)
         return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT] + "\n[Cut here.]"
 
+    def had_no_effect(self) -> bool:
+        """Note that nothing visible changed after the last step.
+
+        Some apps accept a press in the background and do nothing. The next click at that place
+        then uses the real mouse, instead of asking the app in vain again.
+
+        Returns:
+            Whether that is so for the last step.
+        """
+        if self._pressed is None:
+            return False
+        self._no_effect = *self._pressed, time.monotonic()
+        logger.info("Nothing changed after a click without the mouse")
+        return True
+
+    def _needs_mouse(self, name: str, args: dict[str, Any]) -> bool:
+        """Return whether this click was tried here without the mouse, to no effect."""
+        if self._no_effect is None or name != "Click" or args.get("loc") is None:
+            return False
+        window, point, when = self._no_effect
+        return (
+            time.monotonic() - when < _MOUSE_SECONDS
+            and _near(point, args["loc"])
+            and pointer_overlay.root_window_at(*map(int, args["loc"])) == window
+        )
+
     async def quick(self, command: local.Command, stop: threading.Event) -> str | None:
         """Do a command that needs no AI, and return what to tell the user.
 
@@ -366,14 +399,14 @@ class Actions:
             name, args = "Scroll", {
                 "loc": list(middle), "direction": command.what, "wheel_times": command.amount,
             }  # fmt: skip
-            words = f"Scrolled {command.what}."
         elif command.kind == local.TAB:
             if self.desktop.process_of(window) not in _TABBED:
                 return None
-            name, args, words = "Shortcut", {"shortcut": "ctrl+t"}, "Opened a new tab."
+            name, args = "Shortcut", {"shortcut": "ctrl+t"}
+        elif command.kind == local.KEY:
+            name, args = "Shortcut", {"shortcut": command.what}
         else:
             name, args = "App", {"mode": "launch", "name": command.what}
-            words = f"Opened {command.what}."
         try:
             output = await self.step(name, args)
         except NotAllowed:
@@ -389,7 +422,7 @@ class Actions:
                 return f"Opening {command.what}."
         if "already" in output:
             return f"It is at the {'end' if command.what == 'down' else 'start'} already."
-        return words
+        return command.reply()
 
     async def _check_target(
         self, name: str, args: dict[str, Any], label: Any, frame: Frame
@@ -526,10 +559,24 @@ class Actions:
 
     async def _act(self, name: str, args: dict[str, Any], risk: str) -> Any:
         """Run the tool, with the app's own pointer where that works, else with the mouse."""
+        if name not in _LOOKING_TOOLS:
+            self._pressed = None
         work = self._without_mouse(name, args)
+        if work and self._needs_mouse(name, args):
+            # The app names what is there more exactly than the gate, which asked nothing so far.
+            if approval.approved_target.get() is None and await self._gate.question(
+                "BackgroundClick", {"loc": args["loc"]}, risk
+            ):
+                return await self.step("BackgroundClick", {"loc": args["loc"]}, risk)
+            logger.info("Click uses the mouse: without it, nothing changed")
+            work = None
         if work:
+            window = pointer_overlay.root_window_at(*map(int, args["loc"]))
             try:
-                return await asyncio.to_thread(work)
+                output = await asyncio.to_thread(work)
+                if name == "Click":
+                    self._pressed = window, args["loc"]
+                return output
             except NotAsked:
                 return await self.step("BackgroundClick", {"loc": args["loc"]}, risk)
             except (PressError, ValueError) as error:
