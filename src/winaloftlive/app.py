@@ -15,13 +15,18 @@ from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from winaloftlive.desktop.approval import ALWAYS, ANSWER_SECONDS, NEVER, RISKY
+from winaloftlive.desktop.approval import ANSWER_SECONDS
 from winaloftlive.live.key import check_key, load_key, save_key
-from winaloftlive.live.settings import DATA_DIR, Settings
+from winaloftlive.live.settings import DATA_DIR, TASKBAR, TRAY, Settings
+from winaloftlive.login import open_at_login, opens_at_login
+from winaloftlive.updates import find_update, version
 from winaloftlive.ui.bar import Bar
+from winaloftlive.ui.options import ASK_CHOICES
 from winaloftlive.ui.parts import logo
 from winaloftlive.ui.setup import SetupWindow
-from winaloftlive.ui.window import Hotkey, WorkWindow, click_through, hide_from_capture
+from winaloftlive.ui.window import (
+    Hotkey, TaskbarButton, WorkWindow, click_through, hide_from_capture, unfit,
+)  # fmt: skip
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +105,7 @@ class Engine(QObject):
 
         desktop = Desktop()
         toolbox = build_toolbox(lambda: desktop)
-        camera = Camera(self._work_window.current)
+        camera = Camera(self._work_window.current, lambda: self._settings.one_window)
         actions = Actions(
             toolbox,
             desktop,
@@ -109,6 +114,8 @@ class Engine(QObject):
             before_input=self._work_window.give_back_focus,
             clear_way=lambda points: click_through(self._bar_handle, points),
             grab=camera.grab,
+            one_window=lambda: self._settings.one_window,
+            slow=lambda: self._settings.slower_mouse,
         )
         self._clear_marks = pointer_overlay.clear_marks
         self._recorder = recorder
@@ -123,6 +130,7 @@ class Engine(QObject):
             camera=camera,
             listener=self,
             silence_ms=self._settings.silence_ms,
+            wishes=lambda: self._settings.instructions,
         )
 
     # From the UI thread -----------------------------------------------------------------
@@ -166,6 +174,11 @@ class Engine(QObject):
             await self._session.close()
 
         self._submit(forget)
+
+    def renew(self) -> None:
+        """Let changed instructions count from the next request on."""
+        if self._session:
+            self._submit(lambda: self._session.renew())
 
     def finish_recording(self) -> None:
         """The user has shown everything."""
@@ -311,6 +324,8 @@ class Engine(QObject):
 class App(QObject):
     """The running app."""
 
+    _looked_for_update = Signal(object, str)
+
     def __init__(self, qt: QApplication) -> None:
         super().__init__()
         self._qt = qt
@@ -329,7 +344,12 @@ class App(QObject):
         qt.installNativeEventFilter(self._hotkey)
         self._hotkey.register([self._settings.hotkey, *HOTKEYS])
         self._tray = self._build_tray()
+        self._taskbar = TaskbarButton(QIcon(logo(256)))
+        self._taskbar.pressed.connect(self.bring_up)
+        self._taskbar.closed.connect(self.quit)
         self.bar.show_voice(self._settings.voice_replies)
+        self._fill_options()
+        self._show_places()
         self.bar.place(self._settings.bar_x, self._settings.bar_y)
         self._setup = SetupWindow(lambda key: check_key(key, self._settings.model))
         hide_from_capture(int(self._setup.winId()))
@@ -356,6 +376,21 @@ class App(QObject):
         bar.stop_pressed.connect(engine.stop)
         bar.answered.connect(self._answer)
         bar.voice_toggled.connect(self._toggle_voice)
+        options = bar.options
+        options.ask_chosen.connect(self._set_ask)
+        options.place_chosen.connect(self._set_place)
+        options.login_switched.connect(self._set_login)
+        options.one_window_switched.connect(lambda on: self._change(one_window=on))
+        options.slower_mouse_switched.connect(lambda on: self._change(slower_mouse=on))
+        options.instructions_saved.connect(self._set_instructions)
+        options.capture_began.connect(self._release_hotkey)
+        options.capture_ended.connect(self._restore_hotkey)
+        options.hotkey_pressed.connect(self._try_hotkey)
+        options.update_wanted.connect(self._look_for_update)
+        options.setup_wanted.connect(self._open_setup)
+        options.new_chat_wanted.connect(self._new_chat)
+        options.quit_wanted.connect(self.quit)
+        self._looked_for_update.connect(options.show_update)
         bar.moved.connect(self._save_place)
         bar.recording_done.connect(self._recorded)
         bar.hidden.connect(engine.cancel_recording)
@@ -363,8 +398,6 @@ class App(QObject):
 
     def _build_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(QIcon(logo(64)), self)
-        keys = self._hotkey.current
-        tray.setToolTip("WinAloftLive" + (f" ({keys})" if keys else ""))
         self._menu = menu = QMenu()
         menu.addAction("Show bar", self.bring_up)
         menu.addAction("New conversation", self._new_chat)
@@ -373,14 +406,11 @@ class App(QObject):
         self._voice_action.setChecked(self._settings.voice_replies)
         self._voice_action.triggered.connect(self._toggle_voice)
         menu.addAction(self._voice_action)
-        ask = menu.addMenu("Ask me first")
+        ask = menu.addMenu("Ask before")
         group = QActionGroup(ask)
-        for value, words in (
-            (RISKY, "Before risky steps"),
-            (ALWAYS, "Before every step"),
-            (NEVER, "Never"),
-        ):
-            action = QAction(words, group, checkable=True)
+        self._ask_actions: dict[str, QAction] = {}
+        for value, words, *_ in ASK_CHOICES:
+            action = self._ask_actions[value] = QAction(words, group, checkable=True)
             action.setChecked(self._settings.ask_before == value)
             action.triggered.connect(lambda _, value=value: self._set_ask(value))
             ask.addAction(action)
@@ -389,7 +419,6 @@ class App(QObject):
         menu.addAction("Quit", self.quit)
         tray.setContextMenu(menu)
         tray.activated.connect(self._tray_clicked)
-        tray.show()
         return tray
 
     def _tray_clicked(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -464,7 +493,89 @@ class App(QObject):
 
     def _set_ask(self, value: str) -> None:
         self._settings.ask_before = value
+        self._ask_actions[value].setChecked(True)
+        self.bar.options.show_ask(value)
         self._save()
+
+    def _change(self, **values: Any) -> None:
+        for name, value in values.items():
+            setattr(self._settings, name, value)
+        self._save()
+
+    def _fill_options(self) -> None:
+        """Show what is set now."""
+        options, settings = self.bar.options, self._settings
+        options.show_version(version())
+        options.show_ask(settings.ask_before)
+        options.show_place(settings.show_in)
+        options.show_switches(opens_at_login(), settings.one_window, settings.slower_mouse)
+        options.show_instructions(settings.instructions)
+        self._show_hotkey()
+
+    def _show_places(self) -> None:
+        place = self._settings.show_in
+        self._tray.setVisible(place != TASKBAR)
+        if place == TRAY:
+            self._taskbar.hide()
+        else:
+            self._taskbar.showMinimized()
+
+    def _set_place(self, place: str) -> None:
+        self._change(show_in=place)
+        self._show_places()
+
+    def _set_login(self, on: bool) -> None:
+        try:
+            open_at_login(on)
+        except Exception:
+            logger.warning("The Startup shortcut could not be changed", exc_info=True)
+            self.bar.options.show_problem("Windows did not allow this change.")
+        self.bar.options.show_switches(
+            opens_at_login(), self._settings.one_window, self._settings.slower_mouse
+        )
+
+    def _set_instructions(self, text: str) -> None:
+        self._change(instructions=text)
+        self.engine.renew()
+
+    def _show_hotkey(self) -> None:
+        keys = self._hotkey.current or ""
+        self._tray.setToolTip("WinAloftLive" + (f" ({keys})" if keys else ""))
+        self.bar.options.show_hotkey(keys)
+
+    def _release_hotkey(self) -> None:
+        """Otherwise pressing the present shortcut would start to listen."""
+        self._hotkey.release()
+
+    def _restore_hotkey(self) -> None:
+        if not self._hotkey.current:
+            self._hotkey.register([self._settings.hotkey, *HOTKEYS])
+        self._show_hotkey()
+
+    def _try_hotkey(self, keys: str) -> None:
+        problem = unfit(keys)
+        if not problem and not self._hotkey.register([keys]):
+            problem = f"Another program already uses {keys}. Try another."
+        if problem:
+            self.bar.options.show_problem(problem)
+            return
+        self._change(hotkey=keys)
+        self.bar.options.end_capture()
+
+    def _look_for_update(self) -> None:
+        def look() -> None:
+            found, problem = None, ""
+            try:
+                found = find_update()
+            except Exception as error:
+                logger.info("Looking for an update failed: %s", type(error).__name__)
+                problem = "Could not reach GitHub. Check the internet and try again."
+            try:
+                self._looked_for_update.emit(found, problem)
+            except RuntimeError:
+                pass  # The app has quit meanwhile.
+
+        threading.Thread(target=look, name="update-check", daemon=True).start()
 
     def _save_place(self, x: int, y: int) -> None:
         self._settings.bar_x, self._settings.bar_y = x, y
@@ -480,6 +591,7 @@ class App(QObject):
         """Let go of everything and leave."""
         self._hotkey.release()
         self._tray.hide()
+        self._taskbar.closed.disconnect(self.quit)
         self.bar.hide()
         self.engine.cancel_recording()
         self.engine.shut_down()

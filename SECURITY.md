@@ -14,9 +14,10 @@ WinAloftLive has the same rights as your Windows user. It can read and change yo
 
 ## Where data goes
 
-- **Google Gemini:** while the bar shows ● LIVE or a request is handled, pictures of the screen with the active window, your voice, your text and the results of tools. The bar and the setup window are left out of the pictures. Everything else on that screen is included, so close what you do not want to send.
+- **Google Gemini:** while the bar shows ● LIVE or a request is handled, pictures of the screen with the active window, your voice, your text and the results of tools. The bar and the setup window are left out of the pictures. Everything else on that screen is included, so close what you do not want to send, or switch on **One window only** in the settings: then all but the window in front is gray, and Gemini does not get the list of the other windows. Tools such as PowerShell can still find out what is open. Your **Instructions** from the settings go along with every conversation.
 - **Web pages:** if you ask it to read a page, it loads that page.
-- **Nobody else:** the project has no server, account, telemetry or update check.
+- **GitHub:** only when you press **Check for updates**, to read the list of versions.
+- **Nobody else:** the project has no server, account or telemetry, and never looks for updates by itself.
 
 What Google does with the data is in the [Gemini API terms](https://ai.google.dev/gemini-api/terms). With unpaid services, Google may use it to improve its products and people may read it.
 

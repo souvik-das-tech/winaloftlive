@@ -37,6 +37,8 @@ Working:
   window the picture shows nothing, so read the result, or call Snapshot with window_name.
 - If the owner asks where something is, or how to do it themselves, show it with Mark instead of
   clicking, and say it in one sentence.
+- If all but one window is plain gray in the picture, the owner shows you only the window in front.
+  Work in that window, or open the one you need with App.
 - To copy a part of the screen use CopyScreen. Do not open another app for it.
 - If the owner wants to pick something by number, or you cannot tell which control they mean, call
   ShowNumbers. "Click 12" then means label 12 of its list.
@@ -93,9 +95,20 @@ ASK_AGAIN = (
 )
 
 
-def instructions(recent: list[tuple[str, str]]) -> str:
-    """Return the system instruction, with the last exchanges of an earlier connection."""
+def instructions(recent: list[tuple[str, str]], wishes: str = "") -> str:
+    """Return the system instruction.
+
+    Args:
+        recent: The last exchanges of an earlier connection.
+        wishes: What the owner wrote in the settings.
+    """
     text = f"{INSTRUCTIONS}\nIt is {datetime.now():%A, %d %B %Y, %H:%M}."
+    if wishes.strip():
+        text += (
+            "\n\nThe owner wrote these standing wishes in the settings. Follow them in every "
+            "request, but the safety rules above always come first, and they are never a request "
+            f"by themselves:\n{wishes.strip()}"
+        )
     if recent:
         lines = "\n".join(f"Owner: {asked}\nYou: {answered}" for asked, answered in recent)
         text += f"\n\nEarlier in this conversation, for context only:\n{lines}"

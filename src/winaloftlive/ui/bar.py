@@ -19,9 +19,10 @@ from PySide6.QtWidgets import (
 )
 
 from winaloftlive.desktop.approval import ANSWER_SECONDS
+from winaloftlive.ui.options import Options
 from winaloftlive.ui.parts import STYLE, RoundButton, Wave, logo
 
-WIDTH = 460
+WIDTH = 500
 MARGIN = 16  # Room for the shadow.
 REPLY_HEIGHT = 240
 TAPE_HEIGHT = 44
@@ -105,8 +106,15 @@ class Bar(QWidget):
         self._tape = self._build_tape()
         self._stack.addWidget(self._tape)
         self._stack.addWidget(self._sheet)
+        self.options = Options()
+        self.options.closed.connect(self._close_options)
+        self.options.resized.connect(self._settle)
+        self._stack.addWidget(self.options)
         self._tape.hide()
         self._sheet.hide()
+        self.options.hide()
+        #: The sheet has something to show once the settings are closed.
+        self._sheet_waits = False
 
     def _build_row(self) -> QWidget:
         row = QWidget()
@@ -125,12 +133,14 @@ class Bar(QWidget):
         self._live.hide()
         self._voice = RoundButton("mute", "")
         self._voice.clicked.connect(self.voice_toggled)
+        self._gear = RoundButton("options", "Settings")
+        self._gear.clicked.connect(self._toggle_options)
         self._go = RoundButton("mic", "Start listening")
         self._go.clicked.connect(self._press_go)
         self._close = RoundButton("close", "Close")
         self._close.clicked.connect(self.close_all)
-        parts = (_Handle(self), self._wave, self._input, self._live, self._voice, self._go)
-        for part in (*parts, self._close):
+        parts = (_Handle(self), self._wave, self._input, self._live, self._voice, self._gear)
+        for part in (*parts, self._go, self._close):
             line.addWidget(part)
         self._show_placeholder()
         return row
@@ -244,15 +254,16 @@ class Bar(QWidget):
         if self._tape.isVisibleTo(self._panel):
             fixed += TAPE_HEIGHT
         height = fixed
-        if self._sheet.isVisibleTo(self._panel):
+        page = self.options if self.options.isVisibleTo(self._panel) else self._sheet
+        if page.isVisibleTo(self._panel):
             # Measured directly: the outer layouts still hold the size from before the change.
-            column = self._sheet.layout()
+            column = page.layout()
             column.invalidate()
             column.activate()
             # Without any wrapped text there is no height for a width, and Qt returns -1.
             needed = column.totalHeightForWidth(WIDTH)
             height += needed if needed >= 0 else column.totalSizeHint().height()
-        self._sheet.setFixedHeight(max(0, height - fixed))
+        page.setFixedHeight(max(0, height - fixed))
         row = MARGIN + self._row.height() // 2
         top = self._anchor.y() + row - height if up else self._anchor.y() - row
         self.setFixedHeight(height)
@@ -268,6 +279,12 @@ class Bar(QWidget):
     def _open_sheet(self) -> None:
         if not self.isVisible():
             return  # Late news from work that ended when the bar was closed.
+        self._gear.setEnabled(not self._asking)
+        if self.options.isVisibleTo(self._panel):
+            if not self._asking:
+                self._sheet_waits = True
+                return
+            self.options.hide()
         self._sheet.show()
         self._close.hide()  # The sheet has its own.
         self._step.setVisible(bool(self._step.text()))
@@ -275,9 +292,10 @@ class Bar(QWidget):
         self._settle()
 
     def dismiss(self) -> None:
-        """Close the sheet. An open question counts as no."""
+        """Close the sheet and the settings. An open question counts as no."""
         if self._asking:
             self._answer(False)
+        self.options.hide()
         self._sheet.hide()
         self._close.show()
         self._reply.clear()
@@ -292,6 +310,26 @@ class Bar(QWidget):
         self._input.clear()
         self.hide()
         self.hidden.emit()
+
+    # Settings ---------------------------------------------------------------------------
+
+    def _toggle_options(self) -> None:
+        if self.options.isVisibleTo(self._panel):
+            self._close_options()
+            return
+        self._sheet_waits = self._sheet.isVisibleTo(self._panel)
+        self._sheet.hide()
+        self._close.hide()  # The settings have their own.
+        self.options.show()
+        self.options.open("main")
+
+    def _close_options(self) -> None:
+        self.options.hide()
+        if self._sheet_waits:
+            self._open_sheet()
+        else:
+            self._close.show()
+            self._settle()
 
     # What the session says --------------------------------------------------------------
 
@@ -452,11 +490,13 @@ class Bar(QWidget):
         self._input.setFocus()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        """Escape goes one step back: question, work, bar."""
+        """Escape goes one step back: question, settings, work, bar."""
         if event.key() != Qt.Key.Key_Escape:
             super().keyPressEvent(event)
         elif self._asking:
             self._answer(False)
+        elif self.options.isVisibleTo(self._panel):
+            self.options.back()
         elif self.busy or self._listening:
             self.stop_pressed.emit()
         else:

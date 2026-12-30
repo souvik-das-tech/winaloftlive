@@ -39,3 +39,10 @@ def test_hotkeys():
     assert parse_hotkey("ctrl+shift+f5") == (6, 0x74)
     assert parse_hotkey("Space") is None
     assert parse_hotkey("Ctrl+Nope") is None
+
+
+def test_unknown_places_and_long_instructions(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"show_in": "moon", "instructions": "%s"}' % ("x" * 3000), encoding="utf-8")
+    settings = Settings.load(path)
+    assert settings.show_in == "tray" and len(settings.instructions) == 2000

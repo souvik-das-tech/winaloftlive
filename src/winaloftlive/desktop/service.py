@@ -31,7 +31,7 @@ from winaloftlive.tree.host_process import (
 )
 from winaloftlive.desktop import approval, background_press, background_type, pointer_overlay, quiet
 from winaloftlive.desktop import screenshot as screenshot_capture
-from winaloftlive.desktop.control import ControlBlocked, get_controller
+from winaloftlive.desktop.control import ControlBlocked, get_controller, only_front
 from winaloftlive.desktop import window_list as win32_windows
 from winaloftlive.infrastructure import safe_get
 from collections.abc import Callable, Iterator
@@ -543,6 +543,18 @@ class Desktop:
                     other_windows_handles.discard(primary.handle)
                     for window in matching_windows[1:]:
                         other_windows_handles.add(window.handle)
+            if only_front.get():
+                # Not even their names: the taskbar and the lists would give them away.
+                front = win32gui.GetForegroundWindow()
+                if not win32_windows.belongs_to(tree_active_window_handle or 0, front):
+                    tree_active_window_handle = None
+                other_windows_handles = {
+                    handle
+                    for handle in other_windows_handles
+                    if win32_windows.belongs_to(handle, front)
+                }
+                windows = []
+                covered_windows, background_browsers = {}, {}
             # controls_handles is in z-order, front first. Keep that order: the tree walks the
             # windows in the order given and skips the rest once the element limit is reached.
             z_order = {handle: index for index, handle in enumerate(controls_handles)}

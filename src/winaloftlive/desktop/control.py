@@ -18,6 +18,11 @@ current_stop: contextvars.ContextVar[threading.Event | None] = contextvars.Conte
     "winaloftlive_stop", default=None
 )
 
+#: The user lets Gemini see the window in front only.
+only_front: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "winaloftlive_only_front", default=False
+)
+
 
 class ControlBlocked(RuntimeError):
     """The user pressed Stop."""

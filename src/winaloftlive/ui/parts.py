@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QWidget
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QAbstractButton, QRadioButton, QWidget
 
 TEXT = "#ffffff"
 MINT = "#5fe3b1"
@@ -15,6 +15,7 @@ PINE = "#0b5a5c"
 DARK = "#0d2b2a"
 FILL = QColor(255, 255, 255, 28)
 FILL_HOVER = QColor(255, 255, 255, 52)
+SOFT = QColor(214, 238, 232, 215)
 
 STYLE = """
 * { font-family: "Segoe UI Variable Text", "Segoe UI", "Nirmala UI"; font-size: 14px; color: #fff; }
@@ -26,6 +27,17 @@ QLineEdit { background: transparent; border: 0; padding: 0; selection-background
 QScrollArea, #content { background: transparent; border: 0; }
 #heard, #step { color: rgba(214, 238, 232, 215); font-size: 13px; }
 #title { font-size: 16px; font-weight: 600; }
+#note { color: rgba(214, 238, 232, 215); font-size: 13px; }
+#keys { background: rgba(5, 20, 18, 160); border-radius: 10px; }
+#key { background: #e8f5f1; color: #0d2b2a; border-radius: 6px; border-bottom: 3px solid #7fb5a8;
+  padding: 7px 12px; font-size: 15px; font-weight: 600; }
+#wishes { background: rgba(5, 20, 18, 160); border: 1px solid rgba(255, 255, 255, 34);
+  border-radius: 10px; padding: 8px; }
+#segments { background: rgba(5, 20, 18, 160); border-radius: 10px; }
+#segments QPushButton { background: transparent; border-radius: 8px; padding: 5px 12px; font-size: 13px; }
+#segments QPushButton:checked { background: rgba(255, 255, 255, 52); }
+#segments QPushButton:focus { border: 2px solid #fff; padding: 3px 10px; }
+#warning { color: #ffc56b; font-size: 13px; }
 #error { color: #ffc56b; background: transparent; }
 #live { color: #5fe3b1; font-size: 11px; font-weight: 700; }
 #tape { background: rgba(217, 45, 32, 70); border-radius: 14px; }
@@ -100,7 +112,7 @@ def logo(size: int) -> QPixmap:
 
 
 class RoundButton(QAbstractButton):
-    """A round button with a drawn icon: mic, stop, sound, mute or close."""
+    """A round button with a drawn icon: mic, stop, sound, mute, options, back or close."""
 
     def __init__(self, kind: str, tip: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -123,6 +135,7 @@ class RoundButton(QAbstractButton):
         """Draw the circle and the icon."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(1 if self.isEnabled() else 0.4)
         painter.setPen(Qt.PenStyle.NoPen)
         ink = QColor(TEXT)
         if self.kind == "mic":
@@ -151,6 +164,13 @@ class RoundButton(QAbstractButton):
         elif self.kind == "close":
             painter.drawLine(QPointF(12, 12), QPointF(20, 20))
             painter.drawLine(QPointF(20, 12), QPointF(12, 20))
+        elif self.kind == "back":
+            painter.drawPolyline([QPointF(18, 11.5), QPointF(13.5, 16), QPointF(18, 20.5)])
+        elif self.kind == "options":
+            for y, knob in ((13, 18.5), (19, 13.5)):
+                painter.drawLine(QPointF(10, y), QPointF(knob - 2, y))
+                painter.drawLine(QPointF(knob + 2, y), QPointF(22, y))
+                painter.drawEllipse(QPointF(knob, y), 2, 2)
         else:
             horn = QPainterPath(QPointF(9.5, 14))
             for x, y in ((12, 14), (15.5, 11), (15.5, 21), (12, 18), (9.5, 18)):
@@ -163,6 +183,140 @@ class RoundButton(QAbstractButton):
             else:
                 painter.drawLine(QPointF(18.5, 14), QPointF(22.5, 18))
                 painter.drawLine(QPointF(22.5, 14), QPointF(18.5, 18))
+
+
+def _paint_words(painter: QPainter, font: QFont, left: int, title: str, detail: str) -> None:
+    """Draw a bold line with a softer one below it."""
+    bold = QFont(font)
+    bold.setWeight(QFont.Weight.DemiBold)
+    painter.setFont(bold)
+    painter.setPen(QColor(TEXT))
+    painter.drawText(QPointF(left, 21 if detail else 30), title)
+    small = QFont(font)
+    small.setPixelSize(13)
+    painter.setFont(small)
+    painter.setPen(SOFT)
+    painter.drawText(QPointF(left, 40), detail)
+
+
+class OptionRow(QAbstractButton):
+    """A setting with its value. Pressing it opens its page."""
+
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        self._title = title
+        self._value = ""
+        self.setFixedHeight(50)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    @property
+    def value(self) -> str:
+        """What is shown below the title."""
+        return self._value
+
+    def show_value(self, value: str) -> None:
+        """Show what is chosen now."""
+        self._value = value
+        self.setAccessibleName(f"{self._title}: {value}" if value else self._title)
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        """As wide as there is room."""
+        return QSize(200, 50)
+
+    def paintEvent(self, _: object) -> None:
+        """Draw the words and an arrow."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(TEXT), 1.5) if self.hasFocus() else Qt.PenStyle.NoPen)
+        painter.setBrush(FILL if self.underMouse() else Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+        _paint_words(painter, self.font(), 10, self._title, self._value)
+        painter.setPen(QPen(SOFT, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        x, y = self.width() - 18, self.height() / 2
+        painter.drawPolyline([QPointF(x, y - 4.5), QPointF(x + 4.5, y), QPointF(x, y + 4.5)])
+
+
+class Switch(QAbstractButton):
+    """A setting that is on or off."""
+
+    def __init__(self, title: str, detail: str = "") -> None:
+        super().__init__()
+        self._detail = detail
+        self.setText(title)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(detail)
+        self.setCheckable(True)
+        self.setFixedHeight(50)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def sizeHint(self) -> QSize:
+        """As wide as there is room."""
+        return QSize(200, 50)
+
+    def paintEvent(self, _: object) -> None:
+        """Draw the words and the switch."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(TEXT), 1.5) if self.hasFocus() else Qt.PenStyle.NoPen)
+        painter.setBrush(FILL if self.underMouse() else Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+        _paint_words(painter, self.font(), 10, self.text(), self._detail)
+        track = QRectF(self.width() - 46, self.height() / 2 - 10, 36, 20)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(TEAL) if self.isChecked() else FILL_HOVER)
+        painter.drawRoundedRect(track, 10, 10)
+        painter.setBrush(QColor(TEXT))
+        knob = track.right() - 10 if self.isChecked() else track.left() + 10
+        painter.drawEllipse(QPointF(knob, track.center().y()), 7.5, 7.5)
+
+
+class Choice(QRadioButton):
+    """One of several answers, with a line that explains it."""
+
+    def __init__(self, title: str, detail: str, badge: str = "") -> None:
+        super().__init__(title)
+        self._detail = detail
+        self._badge = badge
+        self.setAccessibleDescription(detail)
+        self.setFixedHeight(50)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def sizeHint(self) -> QSize:
+        """As wide as there is room."""
+        return QSize(200, 50)
+
+    def hitButton(self, pos: QPoint) -> bool:
+        """The whole row can be pressed."""
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _: object) -> None:
+        """Draw the circle, the words and the badge."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(TEXT), 1.5) if self.hasFocus() else Qt.PenStyle.NoPen)
+        painter.setBrush(FILL if self.underMouse() else Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+        middle = QPointF(20, self.height() / 2)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self.isChecked():
+            painter.setPen(QPen(QColor(TEXT), 5))
+            painter.drawEllipse(middle, 7, 7)
+        else:
+            painter.setPen(QPen(SOFT, 1.5))
+            painter.drawEllipse(middle, 9, 9)
+        _paint_words(painter, self.font(), 42, self.text(), self._detail)
+        if self._badge:
+            small = QFont(self.font())
+            small.setPixelSize(12)
+            painter.setFont(small)
+            width = painter.fontMetrics().horizontalAdvance(self._badge) + 18
+            place = QRectF(self.width() - width - 10, 6, width, 20)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(FILL_HOVER)
+            painter.drawRoundedRect(place, 6, 6)
+            painter.setPen(QColor(TEXT))
+            painter.drawText(place, Qt.AlignmentFlag.AlignCenter, self._badge)
 
 
 class Wave(QWidget):

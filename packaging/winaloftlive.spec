@@ -2,6 +2,7 @@
 import tomllib
 from pathlib import Path
 
+from PyInstaller.utils.hooks import copy_metadata
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo,
     StringFileInfo,
@@ -36,7 +37,8 @@ version = VSVersionInfo(
 a = Analysis(
     [str(PACKAGE / "__main__.py")],
     pathex=[str(ROOT / "src")],
-    datas=[(str(PACKAGE / "assets"), "winaloftlive/assets")],
+    # The metadata holds the version that the settings show.
+    datas=[(str(PACKAGE / "assets"), "winaloftlive/assets"), *copy_metadata("winaloftlive")],
     hiddenimports=["comtypes.stream", "win32timezone"],
     excludes=["tkinter", "pytest", "_pytest", "setuptools", "PySide6.QtQml", "PySide6.QtQuick"],
 )

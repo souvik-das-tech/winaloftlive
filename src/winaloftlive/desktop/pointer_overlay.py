@@ -10,6 +10,7 @@ when nothing is left.
 """
 
 from collections.abc import Sequence
+import contextvars
 import ctypes
 import logging
 import threading
@@ -33,6 +34,7 @@ from winaloftlive.desktop.overlay_layer import (
 logger = logging.getLogger(__name__)
 
 GLIDE_SECONDS = 0.3
+SLOW_GLIDE_SECONDS = 1.1
 _LINGER_SECONDS = 4.0
 _TAP_SECONDS = 0.45
 _FRAME_SECONDS = 1 / 60
@@ -59,6 +61,11 @@ _monitor_user32 = ctypes.WinDLL("user32")
 _monitor_user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 _monitor_user32.MonitorFromPoint.restype = wintypes.HMONITOR
 _MONITOR_DEFAULTTONEAREST = 2
+
+#: The user wants to follow the pointer.
+slow_pointer: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "winaloftlive_slow_pointer", default=False
+)
 
 Box = tuple[int, int, int, int]
 
@@ -256,6 +263,7 @@ class _Overlay:
         # The pointer: where its glide began and ends, and when it goes away.
         self.start_point = self.target = (0, 0)
         self.moved_at = 0.0
+        self.glide = GLIDE_SECONDS
         self.pointer_until = 0.0
         self.tap_at: float | None = None
         # The numbers, already rendered.
@@ -266,7 +274,7 @@ class _Overlay:
 
     def position(self, now: float) -> tuple[int, int]:
         """Return where the pointer is on its way to the target."""
-        progress = _ease((now - self.moved_at) / GLIDE_SECONDS)
+        progress = _ease((now - self.moved_at) / self.glide)
         (x1, y1), (x2, y2) = self.start_point, self.target
         return round(x1 + (x2 - x1) * progress), round(y1 + (y2 - y1) * progress)
 
@@ -329,7 +337,7 @@ class _Overlay:
                     target, tap_at = self.target, self.tap_at
                     wanted_numbers, watched = self.numbers, self.watched
                     wanted_marks = self.marks
-                    gliding = has_pointer and now - self.moved_at < GLIDE_SECONDS
+                    gliding = has_pointer and now - self.moved_at < self.glide
 
                 if has_pointer:
                     current = scale_at(*target)
@@ -432,10 +440,11 @@ def point_at(x: int, y: int) -> float:
                 start = (x, y)  # The secure desktop hides the cursor position.
         _overlay.start_point, _overlay.target = start, (x, y)
         _overlay.moved_at = now
-        _overlay.pointer_until = now + GLIDE_SECONDS + _LINGER_SECONDS
+        glide = _overlay.glide = SLOW_GLIDE_SECONDS if slow_pointer.get() else GLIDE_SECONDS
+        _overlay.pointer_until = now + glide + _LINGER_SECONDS
         _overlay.tap_at = None
         _overlay.changed_locked()
-    return GLIDE_SECONDS
+    return glide
 
 
 def tap() -> None:

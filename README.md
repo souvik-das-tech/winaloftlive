@@ -27,7 +27,7 @@ You need 64-bit Windows 10 (version 1809 or later) or Windows 11, internet, and 
 
 The installer is not signed yet, so Windows may show "Windows protected your PC". Check that you downloaded it from this repository, compare the file with the `.sha256` file next to it if you like, then choose **More info** and **Run anyway**.
 
-To change the key later, right-click the tray icon and choose **Gemini key…**.
+To change the key later, press the settings button in the bar and choose **More**, **Set up again**.
 
 ## Use
 
@@ -37,7 +37,8 @@ To change the key later, right-click the tray icon and choose **Gemini key…**.
 | Type a request | Write in the bar and press `Enter` |
 | Stop and hide the bar | `Esc` in the bar |
 | Hear the answers | Speaker button in the bar |
-| New conversation, asking rules, key, quit | Right-click the tray icon |
+| Shortcut, asking rules, instructions, key and more | Settings button next to the microphone |
+| New conversation, quit | Right-click the tray icon, or **More** in the settings |
 
 Try: *"Open Notepad and write a shopping list"*, *"Where do I change the wallpaper?"*, *"Show numbers"* and then *"Click 12"*.
 

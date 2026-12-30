@@ -21,7 +21,7 @@ import win32gui
 
 from winaloftlive.desktop import approval, pointer_overlay
 from winaloftlive.desktop.background_press import NotAsked, PressError, names_agree, pressable_at
-from winaloftlive.desktop.control import current_stop
+from winaloftlive.desktop.control import current_stop, only_front
 from winaloftlive.infrastructure.thread_affinity import run_uia_affine
 from winaloftlive.live import check, local
 from winaloftlive.live.gate import Gate, Question, take_risk
@@ -260,6 +260,8 @@ class Actions:
         before_input: Callable[[], None] = lambda: None,
         clear_way: Callable[[list[list[int]]], AbstractContextManager[Any]] = lambda _: nullcontext(),
         grab: Callable[[], Frame] | None = None,
+        one_window: Callable[[], bool] = lambda: False,
+        slow: Callable[[], bool] = lambda: False,
     ) -> None:
         """Bind the tools to the screen and the person in front of it.
 
@@ -271,11 +273,15 @@ class Actions:
             before_input: Gives the keyboard focus back to the user's window.
             clear_way: Lets clicks at these points pass through the bar.
             grab: Takes a picture, to check a place right before a click.
+            one_window: Whether only the window in front may be read.
+            slow: Whether the user wants to follow the pointer.
         """
         self.toolbox = toolbox
         self.desktop = desktop
         self._ask = ask
         self._gate = Gate(desktop, ask_before)
+        self._one_window = one_window
+        self._slow = slow
         self._before_input = before_input
         self._clear_way = clear_way
         self._grab = grab
@@ -471,6 +477,10 @@ class Actions:
         points = [args[key] for key in ("loc", "from_loc") if key in args]
         if name not in _POINTER_TOOLS | _BACKGROUND_TOOLS:
             points = []
+        if self._one_window() and args.get("window_name"):
+            raise NotAllowed(
+                "The owner lets you see and use the window in front only. Leave out window_name."
+            )
         question = await self._look(name, args, points, risk)
         if question and self._sent and self._sent[0] is current_stop.get():
             if self._sent[1] == question:
@@ -491,10 +501,14 @@ class Actions:
             pointer_overlay.clear_marks()  # What they point at is about to change.
         approved = approval.approved_target.set(question.target if question else None)
         gated = approval.gated.set(not self._gate.off)
+        front = only_front.set(self._one_window())
+        slow = pointer_overlay.slow_pointer.set(self._slow())
         try:
             with self._clear_way(points):
                 output = await self._act(name, args, risk)
         finally:
+            pointer_overlay.slow_pointer.reset(slow)
+            only_front.reset(front)
             approval.gated.reset(gated)
             approval.approved_target.reset(approved)
         if question and question.effect in (approval.SEND, approval.PAY):
@@ -526,6 +540,8 @@ class Actions:
         if name not in _POINTER_TOOLS - {"Move"} or args.get("clicks") == 0:
             return await tool.call(args)
         before = win32api.GetCursorPos()
+        if self._slow() and args.get("loc"):
+            await asyncio.sleep(pointer_overlay.point_at(*args["loc"]))
         try:
             return await tool.call(args)
         finally:

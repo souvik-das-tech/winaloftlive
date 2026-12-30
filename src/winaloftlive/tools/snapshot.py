@@ -6,6 +6,7 @@ from typing import Annotated
 from pydantic import Field
 
 from winaloftlive.desktop.background_press import resolve_window
+from winaloftlive.desktop.control import only_front
 from winaloftlive.desktop.utils import remove_private_use_chars, repair_surrogates
 from winaloftlive.toolkit import on_uia_thread
 
@@ -55,7 +56,12 @@ def register(toolbox, *, get_desktop):
         )
         parts = [
             "Focused window:\n" + state.active_window_to_string(),
-            "Open windows:\n" + state.windows_to_string(),
+            "Open windows:\n"
+            + (
+                "The owner lets you see the window in front only."
+                if only_front.get()
+                else state.windows_to_string()
+            ),
             "Controls:\n" + without_pixels(state.tree_state.semantic_tree_to_string()),
         ]
         if use_dom:

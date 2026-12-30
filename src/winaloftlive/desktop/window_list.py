@@ -161,6 +161,9 @@ def _is_menu(class_name: str, style: int, extended_style: int) -> bool:
     )
 
 
+_GA_ROOTOWNER = 3
+
+
 def _enumerate_handles() -> list[int]:
     """Return every top-level window, front to back (the order EnumWindows uses)."""
     handles: list[int] = []
@@ -171,6 +174,37 @@ def _enumerate_handles() -> list[int]:
 
     win32gui.EnumWindows(callback, None)
     return handles
+
+
+def belongs_to(window: int, front: int) -> bool:
+    """Return whether a window is ``front``, or a dialog or menu of it."""
+    if not window or not front:
+        return False
+    try:
+        if window == front or win32gui.GetAncestor(window, _GA_ROOTOWNER) == win32gui.GetAncestor(
+            front, _GA_ROOTOWNER
+        ):
+            return True
+        # Some menus and lists have no owner. A second window of the app has a title bar.
+        return (
+            win32process.GetWindowThreadProcessId(window)
+            == win32process.GetWindowThreadProcessId(front)
+            and bool(win32gui.GetWindowLong(window, win32con.GWL_STYLE) & win32con.WS_POPUP)
+            and not win32gui.GetWindowText(window)
+        )
+    except win32gui.error:
+        return False  # It has just closed.
+
+
+def seen_bounds(window: int) -> tuple[int, int, int, int]:
+    """Return where a window is, without the invisible borders that show what is behind it."""
+    rect = wintypes.RECT()
+    failed = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(window), 9, ctypes.byref(rect), ctypes.sizeof(rect)
+    )  # DWMWA_EXTENDED_FRAME_BOUNDS
+    if failed:
+        return tuple(win32gui.GetWindowRect(window))
+    return rect.left, rect.top, rect.right, rect.bottom
 
 
 def _process_name(process_id: int, cache: dict[int, str]) -> str:

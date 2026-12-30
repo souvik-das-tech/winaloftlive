@@ -14,6 +14,7 @@ import win32gui
 from PIL import Image, ImageDraw
 
 from winaloftlive.desktop import screenshot
+from winaloftlive.desktop.window_list import belongs_to, seen_bounds
 from winaloftlive.live.check import Windows, windows_now
 from winaloftlive.uia import Rect
 
@@ -24,6 +25,8 @@ JPEG_QUALITY = 78
 _CHANGE = 3.0
 #: Width of the copy that shows whether the place of a click has changed.
 _GRAY_WIDTH = 960
+#: What the user does not want to show.
+_HIDDEN = (58, 58, 58)
 
 
 def draw_pointer(image: Image.Image, x: int, y: int) -> None:
@@ -78,11 +81,33 @@ def _tiles(image: Image.Image) -> np.ndarray:
     return np.asarray(image.convert("L").resize((96, 54), Image.Resampling.BOX), dtype=np.float32)
 
 
+def shown_part(windows: Windows, front: int, rect: tuple[int, int, int, int]) -> np.ndarray:
+    """Return which pixels of a display belong to the window in front.
+
+    Args:
+        windows: All windows, front to back.
+        front: The window that the user works in.
+        rect: The bounds of the display.
+    """
+    left, top, right, bottom = rect
+    shown = np.zeros((bottom - top, right - left), dtype=bool)
+    for handle, place in reversed(windows):
+        mine = belongs_to(handle, front)
+        x1, y1, x2, y2 = seen_bounds(handle) if mine else place
+        shown[max(0, y1 - top) : max(0, y2 - top), max(0, x1 - left) : max(0, x2 - left)] = mine
+    return shown
+
+
 class Camera:
     """Takes pictures of the display that the user works on."""
 
-    def __init__(self, work_window: Callable[[], int] = win32gui.GetForegroundWindow) -> None:
+    def __init__(
+        self,
+        work_window: Callable[[], int] = win32gui.GetForegroundWindow,
+        one_window: Callable[[], bool] = lambda: False,
+    ) -> None:
         self._work_window = work_window
+        self._one_window = one_window
 
     def display(self) -> tuple[int, int, int, int]:
         """Return the bounds of the display with the active window."""
@@ -98,9 +123,16 @@ class Camera:
     def grab(self) -> Frame:
         """Take one picture now."""
         rect = self.display()
+        only, front = self._one_window(), self._work_window()
         windows = windows_now()
         image, _ = screenshot.capture(Rect(*rect))
         image = image.convert("RGB")
+        if only:
+            # A window can come up while the picture is taken, so look again afterwards.
+            shown = shown_part(windows, front, rect) & shown_part(windows_now(), front, rect)
+            pixels = np.array(image)
+            pixels[~shown[: pixels.shape[0], : pixels.shape[1]]] = _HIDDEN
+            image = Image.fromarray(pixels)
         gray = _gray(image)
         x, y = win32api.GetCursorPos()
         if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:

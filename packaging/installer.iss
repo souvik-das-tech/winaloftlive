@@ -34,6 +34,10 @@ RestartApplications=no
 Name: desktopicon; Description: "Put a shortcut on the desktop"
 Name: autostart; Description: "Start WinAloftLive when I sign in to Windows"; Flags: unchecked
 
+[UninstallDelete]
+; The app can make this shortcut itself, with "Open at login".
+Type: files; Name: "{userstartup}\WinAloftLive.lnk"
+
 [InstallDelete]
 ; Files of an older version must not stay next to new ones.
 Type: filesandordirs; Name: "{app}\_internal"
@@ -54,6 +58,27 @@ Filename: "{app}\WinAloftLive.exe"; Description: "Start WinAloftLive"; Flags: no
 Filename: "{app}\WinAloftLive.exe"; Parameters: "--quit"; RunOnceId: "Quit"
 
 [Code]
+var
+  Matched: Boolean;
+
+// "Open at login" can have changed since the last installation. Start from what is true now.
+procedure MatchAutostart;
+begin
+  if Matched or not FileExists(ExpandConstant('{localappdata}\Programs\WinAloftLive\WinAloftLive.exe')) then
+    exit;
+  Matched := True;
+  if FileExists(ExpandConstant('{userstartup}\WinAloftLive.lnk')) then
+    WizardSelectTasks('autostart')
+  else
+    WizardSelectTasks('!autostart');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectTasks then
+    MatchAutostart;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;

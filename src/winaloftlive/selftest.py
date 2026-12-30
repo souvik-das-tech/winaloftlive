@@ -74,6 +74,13 @@ def _interface() -> str:
     return qt.platformName()
 
 
+def _version() -> str:
+    from winaloftlive.updates import version
+
+    assert version()
+    return version()
+
+
 def _clean_children() -> str:
     # A folder set here would make started programs load this app's DLL files.
     text = ctypes.create_unicode_buffer(1024)
@@ -87,7 +94,7 @@ def run_checks(report: str) -> int:
     checks: dict[str, Callable[[], str]] = {
         "key": _key, "interface": _interface, "windows": _windows, "tools": _tools,
         "picture": _picture, "powershell": _powershell, "sound": _sound,
-        "children": _clean_children,
+        "children": _clean_children, "version": _version,
     }  # fmt: skip
     results, failed = {}, False
     for name, check in checks.items():

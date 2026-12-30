@@ -128,7 +128,7 @@ def _closing_words(error: ConnectionClosed, model: str) -> str:
     if any(word in lowered for word in ("quota", "exhausted", "rate limit", "429")):
         return "The Gemini quota is used up. Try again later."
     if "api key" in lowered or "permission" in lowered:
-        return f"Google did not accept the key for {model}. Change it in the tray menu."
+        return f"Google did not accept the key for {model}. Change it with Settings > More > Set up again."
     if close and close.code in (1007, 1008):
         return f"Gemini refused the request: {reason[:160]}"
     return "The connection to Gemini broke off. Ask again."
@@ -140,9 +140,11 @@ class LiveSession:
     def __init__(
         self, *, key: str, model: str, actions: Actions, tools: list[dict[str, Any]],
         camera: Camera, listener: Listener, silence_ms: int = SILENCE_MS,
+        wishes: Callable[[], str] = lambda: "",
     ) -> None:
         low, high = _SILENCE_RANGE
         self._silence_ms = min(high, max(low, silence_ms))
+        self._wishes = wishes
         self._key = key
         self._model = model
         self._actions = actions
@@ -175,6 +177,12 @@ class LiveSession:
         self._handle = None  # It belongs to the project of the old key.
         await self.close()
 
+    async def renew(self) -> None:
+        """Connect again before the next request, so that changed wishes count."""
+        self._handle = None
+        self._renew = True
+        await self._renew_if_idle()
+
     # Connection -------------------------------------------------------------------------
 
     def _setup(self) -> dict[str, Any]:
@@ -187,7 +195,13 @@ class LiveSession:
                     "mediaResolution": "MEDIA_RESOLUTION_HIGH",
                 },
                 "systemInstruction": {
-                    "parts": [{"text": instructions([] if self._handle else list(self._recent))}]
+                    "parts": [
+                        {
+                            "text": instructions(
+                                [] if self._handle else list(self._recent), self._wishes()
+                            )
+                        }
+                    ]
                 },
                 # Alone, "Allow" is often heard as "Hello".
                 "inputAudioTranscription": {"adaptationPhrases": ["Allow", "No"]},
@@ -219,8 +233,8 @@ class LiveSession:
                 status = error.response.status_code
                 raise SessionError(
                     {
-                        400: "Google did not accept the request. Check the key in the tray menu.",
-                        401: "Google did not accept the key. Change it in the tray menu.",
+                        400: "Google did not accept the request. Check the key with Settings > More > Set up again.",
+                        401: "Google did not accept the key. Change it with Settings > More > Set up again.",
                         403: f"This key may not use {self._model}.",
                         429: "The Gemini quota is used up. Try again later.",
                     }.get(status, f"Gemini is not available right now ({status}).")

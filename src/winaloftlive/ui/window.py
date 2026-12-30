@@ -13,7 +13,9 @@ from ctypes import wintypes
 import win32con
 import win32gui
 import win32process
-from PySide6.QtCore import QAbstractNativeEventFilter
+from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtWidgets import QWidget
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,7 @@ _MOD_NOREPEAT = 0x4000
 _MODIFIERS = {"ctrl": 2, "alt": 1, "shift": 4, "win": 8}
 _KEYS = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "insert": 0x2D, "pause": 0x13}
 _HOTKEY_ID = 0x574C
+_WM_QUERYOPEN = 0x13
 
 
 def hide_from_capture(handle: int) -> None:
@@ -44,6 +47,44 @@ def parse_hotkey(text: str) -> tuple[int, int] | None:
     if key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
         return mask, 0x6F + int(key[1:])
     return None
+
+
+def hotkey_from(key: int, modifiers: Qt.KeyboardModifier) -> str | None:
+    """Return the shortcut that was just pressed, as ``parse_hotkey`` reads it.
+
+    Args:
+        key: The virtual key code of Windows.
+        modifiers: What was held down.
+    """
+    held = (
+        ("Ctrl", Qt.KeyboardModifier.ControlModifier),
+        ("Alt", Qt.KeyboardModifier.AltModifier),
+        ("Shift", Qt.KeyboardModifier.ShiftModifier),
+        ("Win", Qt.KeyboardModifier.MetaModifier),
+    )
+    names = {code: name.capitalize() for name, code in _KEYS.items()}
+    if 0x70 <= key <= 0x87:
+        name = f"F{key - 0x6F}"
+    elif 0x30 <= key <= 0x39 or 0x41 <= key <= 0x5A:
+        name = chr(key)
+    else:
+        name = names.get(key)
+    if name is None:
+        return None
+    return "+".join([word for word, flag in held if modifiers & flag] + [name])
+
+
+def unfit(text: str) -> str:
+    """Return why a shortcut should not be taken from all other apps, or an empty string."""
+    parsed = parse_hotkey(text)
+    if parsed is None or parsed[0] == _MODIFIERS["shift"]:
+        return "Hold Ctrl or Alt, and press another key."
+    mask, key = parsed
+    if text in ("Alt+F4", "Alt+Tab", "Alt+Shift+Tab", "Ctrl+Alt+Tab", "Ctrl+Shift+Tab"):
+        return "Windows and other apps need that one. Try another."
+    if mask.bit_count() == 1 and key != _KEYS["space"] and key < 0x70:
+        return "Other apps use that one a lot. Hold a second key too, such as Ctrl and Alt."
+    return ""
 
 
 class Hotkey(QAbstractNativeEventFilter):
@@ -78,6 +119,31 @@ class Hotkey(QAbstractNativeEventFilter):
             self._pressed()
             return True, 0
         return False, 0
+
+
+class TaskbarButton(QWidget):
+    """A window that is always minimized, so that the app has a place in the taskbar."""
+
+    pressed = Signal()
+    closed = Signal()
+
+    def __init__(self, icon: QIcon) -> None:
+        super().__init__(None, Qt.WindowType.Window)
+        self.setWindowTitle("WinAloftLive")
+        self.setWindowIcon(icon)
+
+    def nativeEvent(self, kind: object, message: object) -> tuple[bool, int]:
+        """Windows asks before it opens a minimized window. Open the bar instead."""
+        msg = wintypes.MSG.from_address(int(message))
+        if msg.message == _WM_QUERYOPEN:
+            QTimer.singleShot(0, self.pressed)
+            return True, 0
+        return False, 0
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Close in the taskbar menu ends the app."""
+        event.accept()
+        QTimer.singleShot(0, self.closed)
 
 
 def _is_own(window: int) -> bool:

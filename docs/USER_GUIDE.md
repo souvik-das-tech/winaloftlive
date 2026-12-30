@@ -2,7 +2,7 @@
 
 ## The bar
 
-Press `Ctrl+Alt+Space` in any app and speak. Press it again to stop everything. If another program already uses that shortcut, WinAloftLive takes `Ctrl+Shift+Space` or `Ctrl+Alt+L`; hover over the tray icon to see which one.
+Press `Ctrl+Alt+Space` in any app and speak. Press it again to stop everything. If another program already uses that shortcut, WinAloftLive takes `Ctrl+Shift+Space` or `Ctrl+Alt+L`; the settings show which one.
 
 - **● LIVE** means that your screen and microphone are going to Google Gemini. It switches off after 3 minutes of silence.
 - The white button stops the current work. `Esc` or X also hides the bar and the microphone goes off.
@@ -45,11 +45,39 @@ It recognizes risky buttons by their names. Gemini also has to say for every ste
 
 Right before a click it compares the place with the picture that Gemini saw. If another window or something else is there now, it does not click and looks again. If a click changes nothing on the screen, the steps planned after it are not done. A video or animation counts as a change, so this does not catch everything.
 
-Change this in the tray menu under **Ask me first**. "Never" removes this protection.
+### Change when it asks
+
+Press the settings button next to the microphone, then **Ask before**:
+
+- **Only when it matters**: the steps above.
+- **Every step**: you approve each click and keystroke.
+- **Never**: it acts without checking with you. A wrong click could send, buy or delete something. **Stop** still works at any time.
+
+A change counts from the next step. The tray menu has the same choice under **Ask before**.
 
 ## Settings
 
-The tray menu has the common ones. The rest are in `%USERPROFILE%\.winaloftlive\settings.json`; quit the app before you change them.
+Press the settings button next to the microphone.
+
+| Setting | What it does |
+| --- | --- |
+| Ask before | When it asks you first, see above. |
+| Shortcut | Press **Change**, then the new keys, such as `Ctrl+Space`. |
+| Show WinAloftLive in | The tray, the taskbar or both. Closing the taskbar button ends the app. |
+| Open at login | Starts the app when you sign in to Windows. |
+
+Under **More**:
+
+| Setting | What it does |
+| --- | --- |
+| What you can say | The commands that work without Gemini. |
+| Instructions | What you always want, such as "keep emails short". It goes to Google with your requests, so do not put passwords there. |
+| One window only | Gemini sees the window in front, with its menus and dialogs. Everything else is gray. Commands that you ask for can still reach other windows. |
+| Slower mouse | The pointer moves slowly enough to follow. |
+| Updates | Looks for a newer version when you press the button, and opens its page. It installs nothing by itself. |
+| Set up again | Change your Gemini key. |
+
+All of them are also in `%USERPROFILE%\.winaloftlive\settings.json`; quit the app before you change them.
 
 | Name | Values |
 | --- | --- |
@@ -57,6 +85,9 @@ The tray menu has the common ones. The rest are in `%USERPROFILE%\.winaloftlive\
 | `hotkey` | for example `Ctrl+Alt+Space` |
 | `voice_replies` | `true`, `false` |
 | `ask_before` | `risky`, `always`, `never` |
+| `show_in` | `tray`, `taskbar`, `both` |
+| `one_window`, `slower_mouse` | `true`, `false` |
+| `instructions` | Your text, up to 2000 characters |
 | `silence_ms` | How long you have to be silent before it answers, in milliseconds: `200` to `3000`. Use more if it cuts you off. |
 
 The same folder has `gemini-key.bin` (your encrypted key), `workflows` and `winaloftlive.log`.
